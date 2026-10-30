@@ -3,6 +3,7 @@ import utils
 import logging
 import argparse
 import importlib
+import numpy as np
 import torch
 import torch.distributed
 import torch.distributed as dist
@@ -14,6 +15,25 @@ from mmdet.apis import set_random_seed, multi_gpu_test, single_gpu_test
 from mmdet3d.datasets import build_dataset, build_dataloader
 from mmdet3d.models import build_model
 from models.utils import VERSION
+
+
+def save_predictions(dataset, results, num_frames, out_dir):
+    """One <token>.npz per sample in the --pred-dir format of tools/panoptic/eval_panoptic.py."""
+    os.makedirs(out_dir, exist_ok=True)
+    for i, info in enumerate(dataset.data_infos):
+        arrays = {}
+        for k in range(num_frames):
+            r = results[i * num_frames + k]
+            arrays['occ_loc_%d' % k] = r['occ_loc'].astype(np.int16)
+            arrays['sem_pred_%d' % k] = r['sem_pred'].astype(np.uint8)
+            if 'inst_pred' in r:
+                arrays['inst_pred_%d' % k] = r['inst_pred'].astype(np.uint16)
+        scores = results[i * num_frames].get('inst_scores')
+        if scores:
+            arrays['score_ids'] = np.array(list(scores.keys()), dtype=np.int64)
+            arrays['score_vals'] = np.array(list(scores.values()), dtype=np.float32)
+        np.savez_compressed(os.path.join(out_dir, info['token'] + '.npz'), **arrays)
+    logging.info('Saved %d predictions to %s' % (len(dataset.data_infos), out_dir))
 
 
 def evaluate(dataset, results, fut_index, epoch):
@@ -55,6 +75,10 @@ def main():
     parser.add_argument('--local_rank', type=int, default=0)
     parser.add_argument('--world_size', type=int, default=1)
     parser.add_argument('--batch_size', type=int, default=1)
+    parser.add_argument('--panoptic', action='store_true',
+                        help='also report PQ/VPQ/AP against data/nuscenes/occ3d_panoptic_tc')
+    parser.add_argument('--save-preds', default=None,
+                        help='write one <token>.npz per sample here (eval_panoptic.py --pred-dir format)')
     args = parser.parse_args()
 
     # parse configs
@@ -139,6 +163,10 @@ def main():
         for fut_index in cfgs.future_frames:
             evaluate(val_dataset, results[i::len(cfgs.future_frames)], fut_index, -1)
             i = i + 1
+        if args.save_preds:
+            save_predictions(val_dataset, results, len(cfgs.future_frames), args.save_preds)
+        if args.panoptic:
+            val_dataset.eval_panoptic(results)
 
 
 if __name__ == '__main__':

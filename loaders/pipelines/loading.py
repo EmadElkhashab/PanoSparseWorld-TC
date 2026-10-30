@@ -79,11 +79,14 @@ def generate_random_occ_index(n, a, b):
 @PIPELINES.register_module()
 class LoadOccFromFile:
 
-    def __init__(self, occ_root, future_frames=[0], pred_traj=False, ignore_class_names=[]):
+    def __init__(self, occ_root, future_frames=[0], pred_traj=False, ignore_class_names=[],
+                 with_instances=False):
         self.occ_root = occ_root
         self.future_frames = future_frames
         self.pred_traj = pred_traj
         self.ignore_class_names = ignore_class_names
+        # panoptic labels (tools/panoptic/gen_panoptic_occ3d.py): occ_root must point at them
+        self.with_instances = with_instances
         self.occ_class_names = [
             'others', 'barrier', 'bicycle', 'bus', 'car', 'construction_vehicle',
             'motorcycle', 'pedestrian', 'traffic_cone', 'trailer', 'truck',
@@ -139,8 +142,11 @@ class LoadOccFromFile:
                 fut2cur_list.append(fut2cur)
         
         # load lidar and camera visible label
+        instances_list = []
         for occ_file in occ_file_list:
             occ_labels = np.load(occ_file)
+            if self.with_instances:
+                instances_list.append(occ_labels['instances'].astype(np.int32))  # torch has no uint16
             mask_lidar = occ_labels['mask_lidar'].astype(np.bool_)  # [200, 200, 16]
             mask_camera = occ_labels['mask_camera'].astype(np.bool_)  # [200, 200, 16]
             mask_lidar_list.append(mask_lidar)
@@ -160,6 +166,8 @@ class LoadOccFromFile:
         results['mask_lidar'] = mask_lidar_list
         results['mask_camera'] = mask_camera_list
         results['voxel_semantics'] = semantics_list
+        if self.with_instances:
+            results['voxel_instances'] = instances_list
         return results
 
 

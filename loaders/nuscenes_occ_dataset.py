@@ -1,4 +1,5 @@
 import os
+import sys
 import mmcv
 import numpy as np
 import torch
@@ -25,26 +26,40 @@ class NuScenesOccDataset(NuScenesDataset):
         else:
             print('Using random future frames!')
     
+    def load_annotations(self, ann_file):
+        """Keep every info of the split for history lookups; load_interval only thins the
+        samples iterated over. (Taking history from neighbouring entries of a thinned list
+        gave each sample keyframes from seconds earlier or from other scenes.)"""
+        data = mmcv.load(ann_file, file_format='pkl')
+        self.all_infos = list(sorted(data['infos'], key=lambda e: e['timestamp']))
+        self.token_index = {info['token']: i for i, info in enumerate(self.all_infos)}
+        self.metadata = data['metadata']
+        self.version = self.metadata['version']
+        return self.all_infos[::self.load_interval]
+
+    def _neighbour(self, info, key):
+        """The previous / next keyframe ('prev' / 'next') of an info, or None at the scene edge."""
+        index = self.token_index.get(info[key]) if info[key] else None
+        return None if index is None else self.all_infos[index]
+
     def collect_cam_sweeps(self, index, into_past=150, into_future=0):
         all_sweeps_prev = []
-        curr_index = index
+        curr = self.data_infos[index]
         while len(all_sweeps_prev) < into_past:
-            curr_sweeps = self.data_infos[curr_index]['cam_sweeps']
-            if len(curr_sweeps) == 0:
+            curr_sweeps = curr['cam_sweeps']
+            prev = self._neighbour(curr, 'prev')
+            if len(curr_sweeps) == 0 or prev is None:
                 break
             all_sweeps_prev.extend(curr_sweeps)
-            all_sweeps_prev.append(self.data_infos[curr_index - 1]['cams'])
-            curr_index = curr_index - 1
-        
+            all_sweeps_prev.append(prev['cams'])
+            curr = prev
+
         all_sweeps_next = []
-        curr_index = index + 1
-        while len(all_sweeps_next) < into_future:
-            if curr_index >= len(self.data_infos):
-                break
-            curr_sweeps = self.data_infos[curr_index]['cam_sweeps']
-            all_sweeps_next.extend(curr_sweeps[::-1])
-            all_sweeps_next.append(self.data_infos[curr_index]['cams'])
-            curr_index = curr_index + 1
+        curr = self._neighbour(self.data_infos[index], 'next')
+        while len(all_sweeps_next) < into_future and curr is not None:
+            all_sweeps_next.extend(curr['cam_sweeps'][::-1])
+            all_sweeps_next.append(curr['cams'])
+            curr = self._neighbour(curr, 'next')
 
         return all_sweeps_prev, all_sweeps_next
 
@@ -211,6 +226,28 @@ class NuScenesOccDataset(NuScenesDataset):
         
         return {'Semantic mIoU': metric.count_miou(), 'Binary IoU': iou_metric.count_miou()}
     
+    def eval_panoptic(self, occ_results, gt_root='data/nuscenes/occ3d_panoptic_tc', **eval_kwargs):
+        """PQ/SQ/RQ per horizon, VPQ, AP and ID switches (tools/panoptic/eval_panoptic.py).
+
+        occ_results is the flat list val.py collects: len(self.future_frames) dicts per sample
+        with occ_loc and sem_pred, plus inst_pred and inst_scores once the model predicts instances.
+        """
+        panoptic_dir = osp.join(osp.dirname(osp.dirname(osp.abspath(__file__))), 'tools', 'panoptic')
+        if panoptic_dir not in sys.path:
+            sys.path.insert(0, panoptic_dir)
+        from eval_panoptic import evaluate, format_results, pred_from_sparse
+
+        num_frames = len(self.future_frames)
+
+        def get_pred(i, ks):
+            return [pred_from_sparse(occ_results[i * num_frames + k]) for k in ks]
+
+        infos = [dict(scene_name=info['scene_name'], token=info['token']) for info in self.data_infos]
+        print('\nStarting panoptic evaluation...')
+        results = evaluate(infos, gt_root, self.future_frames, get_pred, log_every=1000)
+        print(format_results(results))
+        return results
+
     def eval_riou(self, occ_results, fut_index, runner=None, show_dir=None, **eval_kwargs):
         occ_gts = []
         occ_preds = []

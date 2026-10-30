@@ -27,7 +27,8 @@ def init_logging(filename=None, debug=False):
 
 def backup_code(work_dir, verbose=False):
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    for pattern in ['*.py', 'configs/*.py', 'models/*.py', 'loaders/*.py', 'loaders/pipelines/*.py']:
+    for pattern in ['*.py', 'configs/*.py', 'configs/panoptic/*.py', 'configs/panoptic/*/*.py', 'models/*.py', 'models/panoptic/*.py',
+                    'loaders/*.py', 'loaders/pipelines/*.py', 'tools/panoptic/*.py', 'tools/panoptic/*.sh']:
         for file in glob.glob(pattern):
             src = os.path.join(base_dir, file)
             dst = os.path.join(work_dir, 'backup', os.path.dirname(file))

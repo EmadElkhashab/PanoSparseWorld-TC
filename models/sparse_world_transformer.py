@@ -15,6 +15,17 @@ from .checkpoint import checkpoint as cp
 from .csrc.wrapper import MSMV_CUDA
 
 
+def compose_anchor_scores(out, num_classes, num_points):
+    """Per-point class logits from one class distribution per anchor and one occupancy logit per point
+    (anchor_class, 20 Oct): p(point is occupied with class c) = sigmoid(o_p) * softmax(z)_c, returned as
+    logits so the trunk's sigmoid-based loss and decoding work unchanged. Computed in log space, so a
+    class the anchor has nearly ruled out still gets a gradient. out [B, Q, C + P] -> [B, Q, P, C]."""
+    z, o = out[..., :num_classes].float(), out[..., num_classes:num_classes + num_points].float()
+    log_q = F.logsigmoid(o)[..., None] + F.log_softmax(z, dim=-1)[..., None, :]
+    logits = log_q - torch.log1p(-torch.exp(log_q).clamp(max=1 - 1e-6))
+    return logits.to(out.dtype)
+
+
 @TRANSFORMER.register_module()
 class SparseWorldTransformer(BaseModule):
     def __init__(self,
@@ -30,6 +41,7 @@ class SparseWorldTransformer(BaseModule):
                  num_refines=[1, 2, 4, 8, 16, 32],
                  scales=[1.0],
                  pc_range=[],
+                 anchor_class=False,
                  init_cfg=None):
         assert init_cfg is None, 'To prevent abnormal initialization ' \
                             'behavior, init_cfg is not allowed to be set'
@@ -42,20 +54,21 @@ class SparseWorldTransformer(BaseModule):
 
         self.decoder = SparseWorldTransformerDecoder(
             embed_dims, num_frames, future_frames, num_views, num_points, num_layers, num_levels,
-            num_classes, num_refines, num_groups, scales, pc_range=pc_range)
+            num_classes, num_refines, num_groups, scales, pc_range=pc_range, anchor_class=anchor_class)
 
     @torch.no_grad()
     def init_weights(self):
         self.decoder.init_weights()
 
     def forward(self, query_points, query_feat, mlvl_feats, img_metas, fut2cur, fut_list):
-        cls_scores, refine_pts = self.decoder(
+        cls_scores, refine_pts, *query_feats = self.decoder(
             query_points, query_feat, mlvl_feats, img_metas, fut2cur, fut_list)
 
         cls_scores = [torch.nan_to_num(score) for score in cls_scores]
         refine_pts = [torch.nan_to_num(pts) for pts in refine_pts]
 
-        return cls_scores, refine_pts
+        # the final anchor features follow when decoder.return_query_feats is set (panoptic branch)
+        return (cls_scores, refine_pts, *query_feats)
 
 
 class SparseWorldTransformerDecoder(BaseModule):
@@ -72,6 +85,7 @@ class SparseWorldTransformerDecoder(BaseModule):
                  num_groups=4,
                  scales=[1.0],
                  pc_range=[],
+                 anchor_class=False,
                  init_cfg=None):
         super().__init__(init_cfg)
         self.num_layers = num_layers
@@ -97,11 +111,15 @@ class SparseWorldTransformerDecoder(BaseModule):
                 SparseWorldTransformerDecoderLayer(
                     embed_dims, num_frames, future_frames, num_views, num_points, num_levels, num_classes, 
                     num_groups, num_refines[i], last_refines[i], layer_idx=i, 
-                    scale=scales[i], pc_range=pc_range)
+                    scale=scales[i], pc_range=pc_range, anchor_class=anchor_class)
             )
         
         ## embedding for fut2cur, pos_enc, pos_attn
         self.pe_mln = MLN(16)
+        self.return_query_feats = False  # set by SparseWorldPanoptic to expose the final anchor features
+        # Mask2Former queries as tokens in the cycle (models/panoptic/instance_tokens.py), set by
+        # SparseWorldHead(instance_tokens=...): they step after every layer, and the anchors read them
+        self.instance_tokens = None
 
     @torch.no_grad()
     def init_weights(self):
@@ -151,6 +169,7 @@ class SparseWorldTransformerDecoder(BaseModule):
 
         # group image features in advance for sampling, see `sampling_4d` for more details
         # MSMV_CUDA = False  # if use pytorch grid sampling
+        neck_feats = list(mlvl_feats)  # as the neck gave them, for the instance tokens' own sampling (point_image)
         for lvl, feat in enumerate(mlvl_feats):
             # feat = feat.repeat(FT, 1, 1, 1, 1)
             B, TN, GC, H, W = feat.shape  # [B, TN, GC, H, W]
@@ -190,6 +209,11 @@ class SparseWorldTransformerDecoder(BaseModule):
         pos_mat = pos_mat.repeat(1, Q, 1)  # [B*FT, Q, 16]
         query_feat = self.pe_mln(query_feat, pos_mat)
 
+        tokens = None
+        if self.instance_tokens is not None:  # they start as the anchors do: time embedding + plan MLN
+            tokens = self.instance_tokens.init_tokens(time_embed[:, :1], pos_mat[:, :1])
+
+        query_feats = []
         for i, decoder_layer in enumerate(self.decoder_layers):
             DUMP.stage_count = i
 
@@ -199,8 +223,23 @@ class SparseWorldTransformerDecoder(BaseModule):
 
             cls_scores.append(cls_score)
             refine_pts.append(query_points)
+            query_feats.append(query_feat)
+            if tokens is not None:
+                tokens, update = self.instance_tokens.step(i, tokens, query_feat, query_points, cls_score, FT)
+                query_feat = query_feat + update  # zero while the layer's gate is zero
+        if tokens is not None and getattr(self.instance_tokens, 'point_image', False):
+            # the image at each point of the last layer, for the point masks (AnchorPrototypes.sample_images)
+            self.instance_tokens.sample_images(query_points, neck_feats, occ2img, fut2cur, img_metas)
 
+        if self.return_query_feats:
+            return cls_scores, refine_pts, query_feats  # per layer: [B*FT, Q, C], frame-major
         return cls_scores, refine_pts
+
+    def set_num_scene_queries(self, num_scene):
+        """With extra object anchors after the first num_scene queries, the scene anchors must not
+        attend to them (temporal and self-attention), so the scene outputs stay those of the trunk."""
+        for layer in self.decoder_layers:
+            layer.num_scene_queries = num_scene
 
 
 class SparseWorldTransformerDecoderLayer(BaseModule):
@@ -220,10 +259,13 @@ class SparseWorldTransformerDecoderLayer(BaseModule):
                  layer_idx=0,
                  scale=1.0,
                  pc_range=[],
+                 anchor_class=False,
                  init_cfg=None):
         super().__init__(init_cfg)
 
         self.embed_dims = embed_dims
+        # anchor_class: one class per anchor and one occupancy logit per point, instead of a class per point
+        self.anchor_class = anchor_class
         self.future_frames = future_frames
         self.num_classes = num_classes
         self.pc_range = pc_range
@@ -257,6 +299,7 @@ class SparseWorldTransformerDecoderLayer(BaseModule):
 
         self.tempo_attn = MultiheadAttention(embed_dims, num_heads=8, dropout=0.1, batch_first=True)
         self.ln = nn.LayerNorm(embed_dims)
+        self.num_scene_queries = None  # set when object anchors follow the scene anchors (WP5b)
 
         cls_branch = []
         for _ in range(num_cls_fcs):
@@ -264,7 +307,8 @@ class SparseWorldTransformerDecoderLayer(BaseModule):
             cls_branch.append(nn.LayerNorm(self.embed_dims))
             cls_branch.append(nn.ReLU(inplace=True))
         cls_branch.append(nn.Linear(
-            self.embed_dims, self.num_classes * self.num_refines))
+            self.embed_dims, self.num_classes + self.num_refines if anchor_class
+            else self.num_classes * self.num_refines))
         self.cls_branch = nn.Sequential(*cls_branch)
 
         reg_branch = []
@@ -282,6 +326,10 @@ class SparseWorldTransformerDecoderLayer(BaseModule):
 
         bias_init = bias_init_with_prob(0.01)
         nn.init.constant_(self.cls_branch[-1].bias, bias_init)
+        if self.anchor_class:  # the same 0.01 per class at the start: a uniform class, occupancy 0.01 * C
+            nn.init.zeros_(self.cls_branch[-1].bias[:self.num_classes])
+            nn.init.constant_(self.cls_branch[-1].bias[self.num_classes:],
+                              bias_init_with_prob(0.01 * self.num_classes))
 
     def refine_points(self, points_proposal, points_delta):
         B, Q = points_delta.shape[:2]
@@ -304,16 +352,24 @@ class SparseWorldTransformerDecoderLayer(BaseModule):
 
         query_feat = self.norm1(self.mixing(sampled_feat, query_feat))
         BT, Q, C = query_feat.shape
+        tempo_mask = None
+        if self.num_scene_queries is not None and Q > self.num_scene_queries:
+            # tokens are frame-major: index = t * Q + q; scene queries must not see object anchors
+            is_obj = (torch.arange(FT * Q, device=query_feat.device) % Q) >= self.num_scene_queries
+            tempo_mask = (~is_obj)[:, None] & is_obj[None, :]                  # [FT*Q, FT*Q], True = blocked
         query_feat = query_feat.reshape(int(BT/FT), FT * Q, C)
-        query_feat = self.ln(self.ffn(self.tempo_attn(query_feat)))
+        query_feat = self.ln(self.ffn(self.tempo_attn(query_feat, attn_mask=tempo_mask)))
         query_feat = query_feat.reshape(BT, Q, C)
-        query_feat = self.norm2(self.self_attn(query_points, query_feat))
+        query_feat = self.norm2(self.self_attn(query_points, query_feat, self.num_scene_queries))
         query_feat = self.norm3(self.ffn(query_feat))
     
         B, Q = query_points.shape[:2]  # B=B*FT
-        cls_score = self.cls_branch(query_feat)  # [B, Q, P * num_classes]
+        cls_score = self.cls_branch(query_feat)  # [B, Q, P * num_classes], or [B, Q, num_classes + P]
         reg_offset = self.scale * self.reg_branch(query_feat)  # [B, Q, P * 3]
-        cls_score = cls_score.reshape(B, Q, self.num_refines, self.num_classes)
+        if self.anchor_class:
+            cls_score = compose_anchor_scores(cls_score, self.num_classes, self.num_refines)
+        else:
+            cls_score = cls_score.reshape(B, Q, self.num_refines, self.num_classes)
         refine_pt = self.refine_points(query_points, reg_offset)
 
         return query_feat, cls_score, refine_pt
@@ -337,10 +393,12 @@ class SparseWorldSelfAttention(BaseModule):
         nn.init.zeros_(self.gen_tau.weight)
         nn.init.uniform_(self.gen_tau.bias, 0.0, 2.0)
 
-    def inner_forward(self, query_points, query_feat):
+    def inner_forward(self, query_points, query_feat, num_scene=None):
         """
         query_points: [B, Q, _, 3]
         query_feat: [B, Q, C]
+        num_scene: with object anchors after the first num_scene queries, the scene queries
+            do not attend to them
         """
         dist = self.calc_points_dists(query_points)
         tau = self.gen_tau(query_feat)  # [B, Q, 8]
@@ -350,16 +408,19 @@ class SparseWorldSelfAttention(BaseModule):
 
         tau = tau.permute(0, 2, 1)  # [B, 8, Q]
         attn_mask = dist[:, None, :, :] * tau[..., None]  # [B, 8, Q, Q]
+        if num_scene is not None and attn_mask.shape[-1] > num_scene:
+            attn_mask = attn_mask.clone()
+            attn_mask[:, :, :num_scene, num_scene:] = float('-inf')
 
         attn_mask = attn_mask.flatten(0, 1)  # [Bx8, Q, Q]
         return self.attention(query_feat, attn_mask=attn_mask)
 
-    def forward(self, query_points, query_feat):
+    def forward(self, query_points, query_feat, num_scene=None):
         if self.training and query_feat.requires_grad:
-            return cp(self.inner_forward, query_points, query_feat,
+            return cp(self.inner_forward, query_points, query_feat, num_scene,
                       use_reentrant=False)
         else:
-            return self.inner_forward(query_points, query_feat)
+            return self.inner_forward(query_points, query_feat, num_scene)
 
     @torch.no_grad()
     def calc_points_dists(self, points):

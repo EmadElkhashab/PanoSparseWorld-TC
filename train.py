@@ -22,6 +22,8 @@ def main():
     parser = argparse.ArgumentParser(description='Train a detector')
     parser.add_argument('--config', help="train config file path")
     parser.add_argument('--override', nargs='+', action=DictAction)
+    parser.add_argument('--work-dir', default=None,
+                        help='output folder (default: work_dirs/<model type>/<config>_<date>/<time>)')
     parser.add_argument('--local_rank', type=int, default=0)
     parser.add_argument('--world_size', type=int, default=1)
     args = parser.parse_args()
@@ -61,7 +63,7 @@ def main():
     else:
         run_name = osp.splitext(osp.split(args.config)[-1])[0]
         run_name += '_' + datetime.now().strftime("%Y-%m-%d/%H-%M-%S")
-        work_dir = os.path.join('/lpai/output/models/outputs', cfgs.model.type, run_name)  # todo, ${LPAI_MODEL_DIR}
+        work_dir = args.work_dir or os.path.join('work_dirs', cfgs.model.type, run_name)
 
     if local_rank == 0:
         # if os.path.exists(work_dir):  # must be an empty dir
@@ -83,8 +85,9 @@ def main():
         logging.info('Initializing DDP with %d GPUs...' % world_size)
         dist.init_process_group('nccl', init_method='env://')
 
-    logging.info('Setting random seed: 0')
-    set_random_seed(0, deterministic=True)
+    seed = cfgs.get('seed', 0)  # --override seed=N for repeated runs; 0 for every run before 19 Oct
+    logging.info('Setting random seed: %d' % seed)
+    set_random_seed(seed, deterministic=True)
 
     logging.info('Loading training set from %s' % cfgs.dataset_root)
     train_dataset = build_dataset(cfgs.data.train)
@@ -95,7 +98,7 @@ def main():
         num_gpus=world_size,
         dist=world_size > 1,
         shuffle=True,
-        seed=0,
+        seed=seed,
     )
 
     logging.info('Loading validation set from %s' % cfgs.dataset_root)
