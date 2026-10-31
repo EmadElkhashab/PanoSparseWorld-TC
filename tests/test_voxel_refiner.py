@@ -278,3 +278,62 @@ def test_image_head_learns_the_rendered_labels_and_its_class_probabilities_are_s
     assert all(torch.isfinite(v) for v in losses.values()) and float(losses['loss_refine_seg']) < 0.2 * first
     logits = r._image_maps(outs['neck_feats'][0][0, :1])[1]
     assert int(logits[0, :, 4, 1].argmax()) == CAR and int(logits[0, :, 4, 6].argmax()) == ROAD
+
+
+def depth_refiner(fixed=True):
+    """image_refiner with a 2D head and a depth head over 0-4 m in 1 m bins, with fixed its logits on the bin 2-3 m."""
+    torch.manual_seed(0)
+    r = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, image_dims=2, image_in_dims=2, num_views=1,
+                     pc_range=(-4, -4, -1, 4, 4, 1), image_head=8, image_seg_weight=1.0, depth_bins=4,
+                     depth_range=(0.0, 4.0), image_depth_weight=1.0)
+    if not fixed:
+        return r
+    with torch.no_grad():
+        r.image_depth.weight.zero_()
+        r.image_depth.bias.copy_(torch.tensor([0.0, 0.0, 20.0, 0.0, 0.0]))
+    return r
+
+
+def test_depth_targets_are_bins_with_one_for_no_surface_and_none_outside_the_range():
+    r = depth_refiner()
+    t = r._depth_target(torch.tensor([0.0, 0.5, 2.5, 3.99, 4.0, 9.0]))
+    assert t.tolist() == [4, 0, 2, 3, -100, -100]
+
+
+def test_depth_evidence_marks_the_surface_the_free_space_before_it_and_the_hidden_voxels_behind():
+    r = depth_refiner()
+    vol = r._image_volume(image_outs(T=1))
+    Z, D, S = GRID[2], 17 + 2, 17
+    assert vol.shape == (1, (D + 3 + S) * Z + 1, 8, 8)
+    assert r.stem[0].in_channels == (17 + 1 + 4) * Z + (D + 3 + S) * Z + 1
+    at = lambda c, x: float(vol[0, c * Z + 1, x, 4])          # noqa: E731  (y 0.5 m, z 0.5 m)
+    assert at(D, 6) > 0.99 and at(D + 1, 5) > 0.99 and at(D + 2, 7) > 0.99   # surface at 2.5 m, free 1.5, hidden 3.5
+    assert at(D, 5) < 0.01 and at(D + 1, 6) < 0.01 and at(D + 2, 6) < 0.01
+    classes = vol[0, (D + 3) * Z + 1:(D + 3 + S) * Z + 1:Z, 6, 4]
+    assert abs(float(classes.sum()) - 1) < 0.02 and float(vol[0, (D + 3) * Z + 1:(D + 3 + S) * Z + 1:Z, 5, 4].sum()) < 0.02
+    assert float(vol[0, D * Z:(D + 3 + S) * Z, 1, 4].abs().sum()) == 0              # behind the camera: no evidence
+
+
+def test_depth_head_learns_the_rendered_depths():
+    r = depth_refiner(fixed=False)
+    p = np.full(17, 0.01)
+    p[CAR] = 0.9
+    outs = {**toy_outs([[6, 5, 1], [6, 2, 1]], [p, p], N=2), **image_outs()}
+    sem = torch.full((2, *GRID), FREE, dtype=torch.long)
+    sem[:, 6, 5, 1], sem[:, 6, 2, 1] = CAR, ROAD
+    seg = torch.full((1, 1, 8, 8), 255, dtype=torch.uint8)
+    dep = torch.zeros(1, 1, 8, 8)
+    seg[0, 0, 2:, :4], dep[0, 0, 2:, :4] = CAR, 1.5                # the left half sees a car 1.5 m away
+    seg[0, 0, 2:, 4:], dep[0, 0, 2:, 4:] = ROAD, 3.5
+    assert 'loss_refine_depth' not in r.loss(outs, sem, gt_seg_2d=seg)   # no depth targets, no depth loss
+    opt = torch.optim.Adam(r.parameters(), lr=1e-2)
+    first = None
+    for _ in range(60):
+        losses = r.loss(outs, sem, gt_seg_2d=seg, gt_depth_2d=dep)
+        first = float(losses['loss_refine_depth']) if first is None else first
+        opt.zero_grad()
+        sum(losses.values()).backward()
+        opt.step()
+    assert all(torch.isfinite(v) for v in losses.values()) and float(losses['loss_refine_depth']) < 0.2 * first
+    depth = r._image_maps(outs['neck_feats'][0][0, :1], with_depth=True)[2].argmax(1)
+    assert int(depth[0, 4, 1]) == 1 and int(depth[0, 4, 6]) == 3 and int(depth[0, 0, 1]) == 4   # rows 0-1: no surface

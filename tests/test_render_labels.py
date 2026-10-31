@@ -40,3 +40,13 @@ def test_voxels_outside_the_camera_mask_are_not_drawn():
     seg = render(mask_near=False)['gt_seg_2d']
     assert (seg[0, 2:4, 3] == ROAD).all()             # the road voxel shows where the pedestrian was
     assert not (seg == PED).any()
+
+
+def test_with_depth_each_cell_also_holds_its_nearest_voxels_depth():
+    out = RenderOccLabels2D(num_views=1, stride=1, pc_range=(-4, -4, -1, 4, 4, 1), voxel_size=1.0,
+                            with_depth=True)(results())
+    seg, dep = out['gt_seg_2d'], out['gt_depth_2d']
+    assert dep.shape == (1, 8, 8) and dep.dtype == np.float32
+    assert np.allclose(dep[0, 2:4, 2:4], 2.5)          # the pedestrian voxel's centre, 2.5 m along the camera axis
+    assert np.allclose(dep[0, 2:4, 6:8], 3.5)          # the manmade voxel at x 3-4 m
+    assert (dep[seg == 255] == 0).all() and (dep[seg != 255] > 0).all()

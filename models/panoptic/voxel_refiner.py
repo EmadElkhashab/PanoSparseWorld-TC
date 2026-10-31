@@ -10,7 +10,11 @@ a class-weighted cross-entropy on the occupied ones, optionally with a Lovasz-so
 With image_dims (29 Oct) it also reads the current frame's images at every voxel (_image_volume), since the trunk's
 anchor features are shared by all points of an anchor and cannot tell a pedestrian from the wall beside it. With
 image_head (29 Oct) a small 2D head reads them first and predicts each image cell's class, trained on the labels
-rendered into the views (RenderOccLabels2D) with image_seg_weight; its class probabilities are sampled too.
+rendered into the views (RenderOccLabels2D) with image_seg_weight; its class probabilities are sampled too. With
+depth_bins (31 Oct) the head also predicts how far the first surface on each cell's ray is (trained on the rendered
+labels' depths with image_depth_weight), and every voxel reads, from the views that see it, the probability that the
+surface lies at its depth, in front of it or beyond it (then the voxel is visible free space), and the class
+probabilities weighted by the first, so the image's evidence sits on one voxel of the ray instead of all of them.
 
 At inference it post-processes the panoptic output of any instance head (refine): voxels it calls free are dropped
 (also those the head gave an ID: the head's bloat), voxels it calls occupied are added with its class, and an added
@@ -64,7 +68,8 @@ class VoxelRefiner(BaseModule):
     def __init__(self, num_classes=17, embed_dims=256, feat_dims=8, hidden=128, grid=(200, 200, 16),
                  class_weights=None, occ_weight=1.0, cls_weight=1.0, num_things=10, test_cfg=None, init_cfg=None,
                  lovasz_weight=0.0, image_dims=0, image_level=0, image_in_dims=256, num_views=6, image_frames=1,
-                 pc_range=(-40.0, -40.0, -1.0, 40.0, 40.0, 5.4), image_head=0, image_seg_weight=0.0):
+                 pc_range=(-40.0, -40.0, -1.0, 40.0, 40.0, 5.4), image_head=0, image_seg_weight=0.0, depth_bins=0,
+                 depth_range=(1.0, 57.0), image_depth_weight=0.0):
         super().__init__(init_cfg)
         self.num_classes, self.grid, self.num_things = num_classes, tuple(grid), num_things
         self.occ_weight, self.cls_weight = occ_weight, cls_weight
@@ -81,6 +86,13 @@ class VoxelRefiner(BaseModule):
         # +1.5 per quarter of the objects fixed; r3 read the frozen features through a 1x1 projection, without spatial
         # context in the image, and learned only through the 3D loss, where one pixel serves every voxel on its ray
         self.image_head, self.image_seg_weight = image_head, image_seg_weight
+        # depth_bins (31 Oct): the segments the head finds would reach VPQ 23.95 instead of 10.15 with only their true
+        # object's voxels (full val, best model); the extra voxels are mostly free in the labels and lie mostly on the
+        # side toward the ego, and neither the refiner's confidence nor the prediction's own shape picks them out
+        # (learned voxel trimming: AUC 0.69). A view's features alone cannot either: they serve every voxel on the ray
+        # (depth_range: metres along the camera axis, depth_bins uniform bins and one more for no surface in range)
+        assert not depth_bins or image_head, 'the depth head reads the image head\'s features'
+        self.depth_bins, self.depth_range, self.image_depth_weight = depth_bins, tuple(depth_range), image_depth_weight
         # lovasz_weight (29 Oct): small objects lose most to stuff classes (full val, 25% refiner: about half of the
         # occupied pedestrian, cone, bicycle and motorcycle voxels get another class, mostly manmade or the ground)
         self.lovasz_weight = lovasz_weight
@@ -104,10 +116,13 @@ class VoxelRefiner(BaseModule):
         if image_head:
             self.image_net = nn.Sequential(conv_gn(image_in_dims, image_head), conv_gn(image_head, image_head))
             self.image_seg = nn.Conv2d(image_head, num_classes, 1)
+        if depth_bins:
+            self.image_depth = nn.Conv2d(image_head, depth_bins + 1, 1)
         if image_dims:
             self.image_proj = nn.Conv2d(image_head or image_in_dims, image_dims, 1)
         D = image_dims + (num_classes if image_head else 0)                  # sampled channels per voxel and height
-        image_channels = (D + (D + 1 if image_frames > 1 else 0)) * Z + 1 if image_dims else 0
+        D_all = D + (D + 1 if image_frames > 1 else 0) + (3 + num_classes if depth_bins else 0)
+        image_channels = D_all * Z + 1 if image_dims else 0
         self.stem = conv_gn((num_classes + 1 + feat_dims) * Z + image_channels, hidden, k=1)
         self.enc1 = nn.Sequential(ResBlock(hidden), ResBlock(hidden))
         self.down = conv_gn(hidden, 2 * hidden, stride=2)
@@ -148,12 +163,16 @@ class VoxelRefiner(BaseModule):
         the last image_frames frames that see the voxel, and the share of those views that see it, without gradients
         (8 times the samples): the earlier frames' views project from the current ego frame too (compose_lidar2img),
         so a static surface looks alike from every earlier camera position, the free space in front of it does not.
-        Then [N, (2 D + 1) * Z + 1, X, Y]."""
+        Then [N, (2 D + 1) * Z + 1, X, Y]. With depth_bins also the depth evidence (_depth_evidence), 3 + S channels
+        per height more."""
         img_metas, fut2cur, N, H = outs['img_metas'], outs['fut2cur'], self.num_views, self.image_frames
         feat = outs['neck_feats'][self.image_level][:, :N * H].float()                   # [B, H * N, C, h, w]
         B = feat.shape[0]
-        f = self._image_maps(feat.flatten(0, 1))[0]
+        f, _, dlog = self._image_maps(feat.flatten(0, 1), with_depth=True)
         f = f.view(B, N * H, -1, *f.shape[-2:])
+        if self.depth_bins:   # the in-range bins' probabilities and their running sum, a volume over the bins
+            p = dlog.softmax(1)[:, :self.depth_bins]
+            dvol = torch.stack([p, p.cumsum(1)], 1).view(B, N * H, 2, self.depth_bins, *p.shape[-2:])
         lidar2img = f.new_tensor(np.asarray([m['lidar2img'] for m in img_metas], dtype=np.float32))[:, :N * H]
         ego2lidar = f.new_tensor(np.asarray([m['ego2lidar'] for m in img_metas], dtype=np.float32))
         occ2img = lidar2img @ ego2lidar[:, None]                                          # [B, H * N, 4, 4]
@@ -169,6 +188,9 @@ class VoxelRefiner(BaseModule):
                 pts = centres @ fut2cur[t][b].to(f).T                                      # the current ego frame
                 total, _, seen = self._sample(f[b, :N], occ2img[b, :N], pts, img_w, img_h)
                 parts = [total / seen.clamp(min=1)]                                        # [D, X*Y*Z]
+                if self.depth_bins:
+                    parts += self._depth_evidence(f[b, :N, :self.num_classes], dvol[b, :N], occ2img[b, :N], pts,
+                                                  img_w, img_h)
                 if H > 1:
                     with torch.no_grad():
                         s1 = s2 = n = 0
@@ -183,14 +205,46 @@ class VoxelRefiner(BaseModule):
                 vols.append(torch.cat([vol, vol.new_full((1, X, Y), t / max(T - 1, 1))]))
         return torch.stack(vols)
 
-    def _image_maps(self, feat):
+    def _image_maps(self, feat, with_depth=False):
         """What _image_volume samples from views' features feat [V, C, h, w]: [V, D, h, w], and the 2D head's class
-        logits [V, S, h, w] (None without image_head)."""
+        logits [V, S, h, w] (None without image_head); with_depth also its depth logits [V, depth_bins + 1, h, w] (None
+        without depth_bins)."""
         if not self.image_head:
-            return self.image_proj(feat), None
+            maps = self.image_proj(feat), None
+            return maps + (None,) if with_depth else maps
         x = self.image_net(feat)
         seg = self.image_seg(x)
-        return torch.cat([seg.softmax(1), self.image_proj(x)], 1), seg
+        maps = torch.cat([seg.softmax(1), self.image_proj(x)], 1), seg
+        if not with_depth:
+            return maps
+        return maps + (self.image_depth(x) if self.depth_bins else None,)
+
+    def _depth_evidence(self, seg, dvol, occ2img, pts, img_w, img_h):
+        """From the views that see each point pts [P, 4] (homogeneous, the current ego frame), projected by occ2img
+        [V, 4, 4]: the depth head's probability that the first surface on the point's ray lies at the point's depth (its
+        bin), beyond it (the point is visible free space) and in front of it (the point is hidden), [3, P], and the 2D
+        head's class probabilities seg [V, S, h, w] at the point weighted by the first, [S, P], each averaged over those
+        views. dvol [V, 2, depth_bins, h, w]: the in-range bins' probabilities and their running sum."""
+        cam = torch.einsum('vij,nj->vni', occ2img, pts)                                    # [V, P, 4]
+        depth = cam[..., 2]
+        uv = cam[..., :2] / depth.clamp(min=1e-5)[..., None] / cam.new_tensor([float(img_w), float(img_h)])
+        seen = ((depth > 1e-5) & (uv > 0).all(-1) & (uv < 1).all(-1)).float()             # [V, P]
+        lo, hi = self.depth_range
+        grid = torch.cat([uv * 2 - 1, ((depth - lo) / (hi - lo) * 2 - 1)[..., None]], -1)  # u, v, then the bins' axis
+        s = F.grid_sample(dvol, grid[:, :, None, None], align_corners=False, padding_mode='border')[..., 0, 0]
+        surf, upto = s[:, 0], s[:, 1]                                                       # [V, P]
+        ev = torch.stack([surf, 1 - upto, upto - surf], 1) * seen[:, None]                 # at, beyond, in front
+        cls = F.grid_sample(seg, (uv * 2 - 1)[:, :, None], align_corners=False)[..., 0] * (surf * seen)[:, None]
+        n = seen.sum(0).clamp(min=1)
+        return [ev.sum(0) / n, cls.sum(0) / n]
+
+    def _depth_target(self, depth):
+        """The depth bins of rendered depths [..., h, w] (metres): depth_bins (no surface in range) where no voxel was
+        rendered (0), -100 (ignored) outside depth_range."""
+        lo, hi = self.depth_range
+        b = ((depth - lo) / (hi - lo) * self.depth_bins).floor().long()
+        b = torch.where((depth >= lo) & (depth < hi), b, torch.full_like(b, -100))
+        return torch.where(depth <= 0, torch.full_like(b, self.depth_bins), b)
 
     def _classes(self, logits):
         """The refined class [N, X, Y, Z] from class logits (or log-probabilities) [N, S, X, Y, Z], with thing_bias added
@@ -250,11 +304,12 @@ class VoxelRefiner(BaseModule):
         return results
 
     # ------------------------------------------------------------------ training
-    def loss(self, outs, voxel_semantics, mask_camera=None, gt_seg_2d=None):
+    def loss(self, outs, voxel_semantics, mask_camera=None, gt_seg_2d=None, gt_depth_2d=None):
         """BCE on occupancy and class-weighted CE on the occupied voxels (with lovasz_weight also Lovasz-softmax), all on
         the camera-visible voxels. voxel_semantics / mask_camera: [N, X, Y, Z], frame-major as the trunk's outputs.
         With image_seg_weight also the 2D head's class-weighted CE against gt_seg_2d [B, num_views, h, w], the labels
-        rendered into the current views (255: no voxel seen)."""
+        rendered into the current views (255: no voxel seen); with image_depth_weight its depth head's CE against the
+        bins of gt_depth_2d [B, num_views, h, w], those voxels' depths (_depth_target)."""
         occ_logit, cls_logit = self(outs)
         sem = voxel_semantics.long()
         valid = mask_camera.bool() if mask_camera is not None else torch.ones_like(sem, dtype=torch.bool)
@@ -270,9 +325,17 @@ class VoxelRefiner(BaseModule):
         if self.lovasz_weight:
             l_lov = lovasz_softmax(logits.float().softmax(-1), sem[sel]) if sel.any() else cls_logit.sum() * 0
             losses['loss_refine_lovasz'] = self.lovasz_weight * l_lov
-        if self.image_seg_weight and gt_seg_2d is not None:
+        with_seg = bool(self.image_seg_weight) and gt_seg_2d is not None
+        with_depth = bool(self.image_depth_weight) and gt_depth_2d is not None
+        if with_seg or with_depth:
             feat = outs['neck_feats'][self.image_level][:, :self.num_views].float().flatten(0, 1)
-            seg = self._image_maps(feat)[1]
+            _, seg, dlog = self._image_maps(feat, with_depth=True)
+        if with_depth:
+            target = self._depth_target(gt_depth_2d.flatten(0, 1).float())
+            if dlog.shape[-2:] != target.shape[-2:]:
+                dlog = F.interpolate(dlog, size=target.shape[-2:], mode='bilinear', align_corners=False)
+            losses['loss_refine_depth'] = self.image_depth_weight * F.cross_entropy(dlog, target, ignore_index=-100)
+        if with_seg:
             target = gt_seg_2d.flatten(0, 1).long()
             if seg.shape[-2:] != target.shape[-2:]:
                 seg = F.interpolate(seg, size=target.shape[-2:], mode='bilinear', align_corners=False)

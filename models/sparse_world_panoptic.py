@@ -85,7 +85,8 @@ class SparseWorldPanoptic(SparseWorld):
         # for a branch with its own decoder (A9): the neck's features, the frames and the camera mask
         outs.update(neck_feats=neck_feats, img_metas=img_metas, fut_list=fut_list, mask_camera=mask_camera)
         if self.voxel_refiner is not None and not self.freeze_refiner:
-            losses.update(self.voxel_refiner.loss(outs, voxel_semantics, mask_camera, kwargs.get('gt_seg_2d')))
+            losses.update(self.voxel_refiner.loss(outs, voxel_semantics, mask_camera, kwargs.get('gt_seg_2d'),
+                                                  kwargs.get('gt_depth_2d')))
         if getattr(self.instances(), 'needs_refined', False):
             outs['refined'] = self.voxel_refiner.refined(outs)
         if not self.freeze_instance_head:
