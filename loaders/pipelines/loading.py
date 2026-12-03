@@ -5,6 +5,7 @@ import numpy as np
 import random
 import os.path as osp
 from PIL import Image
+from mmcv.parallel import DataContainer as DC
 from mmdet.datasets.builder import PIPELINES
 from numpy.linalg import inv
 from mmcv.runner import get_dist_info
@@ -76,23 +77,56 @@ def generate_random_occ_index(n, a, b):
     return random_occ_list
 
 
+def load_panobench_labels(path):
+    """A PanoBench-nuScenes label file (<scene>/<token>.npz: occupancy rows x, y, z, 1000 * class + instance, and a
+    bit-packed valid_mask) in Occ3D's convention: semantics with free = 17 (PanoBench's free is 0, its classes 1-16 are
+    Occ3D's), instances (persistent per scene, 0 = none) and the valid mask. PanoBench numbers instances per class, so
+    an object's ID is its whole code, 1000 * class + instance (below 11000). Twin of tools/panoptic/eval_panoptic.py:
+    load_panobench."""
+    d = np.load(path, allow_pickle=False)
+    shape = tuple(int(v) for v in d['volume_size'])
+    occ = d['occupancy'].astype(np.int64)
+    sem, inst = occ[:, 3] // 1000, occ[:, 3] % 1000
+    semantics = np.full(shape, 17, dtype=np.uint8)
+    instances = np.zeros(shape, dtype=np.uint16)
+    loc = tuple(occ[:, :3].T)
+    semantics[loc] = np.where(sem == 0, 17, sem)
+    instances[loc] = np.where(inst > 0, occ[:, 3], 0)
+    valid = np.unpackbits(d['valid_mask'], count=int(np.prod(shape))).reshape(shape).astype(np.bool_)
+    return semantics, instances, valid
+
+
 @PIPELINES.register_module()
 class LoadOccFromFile:
 
     def __init__(self, occ_root, future_frames=[0], pred_traj=False, ignore_class_names=[],
-                 with_instances=False):
+                 with_instances=False, with_boxes=False, label_format='occ3d', box_root=None):
         self.occ_root = occ_root
+        # label_format (3 Nov): 'occ3d' reads <occ_root>/<scene>/<token>/labels.npz; 'panobench' reads PanoBench-nuScenes'
+        # <occ_root>/<scene>/<token>.npz, whose valid_mask serves as both masks
+        assert label_format in ('occ3d', 'panobench') and not (with_boxes and label_format == 'panobench' and not box_root)
+        self.label_format = label_format
         self.future_frames = future_frames
         self.pred_traj = pred_traj
         self.ignore_class_names = ignore_class_names
         # panoptic labels (tools/panoptic/gen_panoptic_occ3d.py): occ_root must point at them
         self.with_instances = with_instances
+        # with_boxes (2 Nov, design 3): each frame's box targets beside its labels (tools/panoptic/gen_object_targets.py),
+        # rows [n, 12] = centre, w, l, h, yaw, velocity (2), Occ3D class, ID, LiDAR + radar points; targets only.
+        # On PanoBench (3 Nov) they are <box_root>/<scene>/<token>/boxes.npz, with PanoBench's IDs
+        self.with_boxes = with_boxes
+        self.box_root = box_root
         self.occ_class_names = [
             'others', 'barrier', 'bicycle', 'bus', 'car', 'construction_vehicle',
             'motorcycle', 'pedestrian', 'traffic_cone', 'trailer', 'truck',
             'driveable_surface', 'other_flat', 'sidewalk',
             'terrain', 'manmade', 'vegetation', 'free'
         ]
+
+    def _label_file(self, scene_name, token):
+        if self.label_format == 'panobench':
+            return osp.join(self.occ_root, scene_name, token + '.npz')
+        return osp.join(self.occ_root, scene_name, token, 'labels.npz')
 
     def __call__(self, results):
         
@@ -111,7 +145,7 @@ class LoadOccFromFile:
         fut2cur_list.append(np.eye(4).astype(np.float32))
 
         scene_name, sample_idx = results['scene_name'], results['sample_idx']
-        occ_file_curr = osp.join(self.occ_root, scene_name, sample_idx, 'labels.npz')
+        occ_file_curr = self._label_file(scene_name, sample_idx)
         occ_file_list.append(occ_file_curr)
 
         current_sample = nusc.get('sample', sample_idx)
@@ -130,7 +164,7 @@ class LoadOccFromFile:
                 sample_idx = next_sample_idx
 
             if i+1 in fut_list:  # self.future_frames
-                occ_file = osp.join(self.occ_root, scene_name, sample_idx, 'labels.npz')
+                occ_file = self._label_file(scene_name, sample_idx)
                 occ_file_list.append(occ_file)
 
                 fut_sample = nusc.get('sample', sample_idx)
@@ -144,15 +178,19 @@ class LoadOccFromFile:
         # load lidar and camera visible label
         instances_list = []
         for occ_file in occ_file_list:
-            occ_labels = np.load(occ_file)
+            if self.label_format == 'panobench':
+                semantics, instances, mask_camera = load_panobench_labels(occ_file)
+                occ_labels, mask_lidar = dict(instances=instances), mask_camera
+            else:
+                occ_labels = np.load(occ_file)
+                mask_lidar = occ_labels['mask_lidar'].astype(np.bool_)  # [200, 200, 16]
+                mask_camera = occ_labels['mask_camera'].astype(np.bool_)  # [200, 200, 16]
+                semantics = occ_labels['semantics']  # [200, 200, 16]
             if self.with_instances:
                 instances_list.append(occ_labels['instances'].astype(np.int32))  # torch has no uint16
-            mask_lidar = occ_labels['mask_lidar'].astype(np.bool_)  # [200, 200, 16]
-            mask_camera = occ_labels['mask_camera'].astype(np.bool_)  # [200, 200, 16]
             mask_lidar_list.append(mask_lidar)
             mask_camera_list.append(mask_camera)
 
-            semantics = occ_labels['semantics']  # [200, 200, 16]
             for class_id in range(len(self.occ_class_names) - 1):
                 mask = semantics == class_id
                 if mask.sum() == 0:
@@ -168,6 +206,17 @@ class LoadOccFromFile:
         results['voxel_semantics'] = semantics_list
         if self.with_instances:
             results['voxel_instances'] = instances_list
+        if self.with_boxes:
+            rows = []
+            for occ_file in occ_file_list:
+                if self.box_root:  # occ_file is <occ_root>/<scene>/<token>.npz
+                    scene, token = osp.basename(osp.dirname(occ_file)), osp.splitext(osp.basename(occ_file))[0]
+                    b = np.load(osp.join(self.box_root, scene, token, 'boxes.npz'))
+                else:
+                    b = np.load(osp.join(osp.dirname(occ_file), 'boxes.npz'))
+                rows.append(np.concatenate([b['centres'], b['wlh'], b['yaw'][:, None], b['velocity'],
+                                            np.stack([b['classes'], b['ids'], b['num_pts']], 1)], 1).astype(np.float32))
+            results['gt_boxes'] = DC(rows, cpu_only=True)
         return results
 
 

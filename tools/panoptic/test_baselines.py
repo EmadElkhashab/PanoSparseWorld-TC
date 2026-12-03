@@ -6,7 +6,7 @@ import numpy as np
 from baselines import components, link, quat_to_mat, voxel_centers, warp
 from panoptic_metrics import FREE_CLASS
 
-CAR, PED = 4, 7
+CAR, PED, TRUCK = 4, 7, 10
 SHAPE = (10, 10, 4)
 
 
@@ -114,6 +114,40 @@ def test_constant_velocity_moves_boxes_with_time(tmp_path):
     assert set(np.unique(i1[car_at(-22.0, -18.0)])) == {0}  # no box there: unlabelled
 
 
+def test_detector_boxes_follow_the_tokens_forecast_into_each_ego_frame(tmp_path):
+    from baselines import detector_boxes
+
+    centers = voxel_centers((200, 200, 16)).reshape(200, 200, 16, 3)
+
+    def car_at(x0, x1):
+        c = centers
+        return (c[..., 0] > x0) & (c[..., 0] < x1) & (abs(c[..., 1]) < 0.8) & (c[..., 2] > 0) & (c[..., 2] < 1.2)
+
+    # the ego drives 1 m forward per keyframe; the tokens' boxes are in the 0 s ego frame
+    infos = [{"scene_name": "s", "token": f"t{n}", "timestamp": n * 500_000, "pose": pose(t=(n, 0.0, 0.0))}
+             for n in range(3)]
+    boxes = {"t0": dict(centres=np.array([[10.0, 0.0, 0.6], [-20.0, 0.0, 0.6]]), yaw=np.zeros(2),
+                        wlh=np.array([[2.0, 4.0, 1.6], [2.0, 4.0, 1.6]]), classes=np.array([CAR, CAR]),
+                        scores=np.array([0.9, 0.1]),                       # the second token is below score_thr
+                        future_centres=np.array([[[13.0, 0.0, 0.6]], [[-20.0, 0.0, 0.6]]]), future_yaw=np.zeros((2, 1)),
+                        future_exist=np.array([[0.9], [0.9]]))}
+    frame0 = car_at(8.2, 11.8) | car_at(-21.8, -18.2)
+    frame1 = car_at(9.2, 12.8)                              # x = 13 in the 0 s frame is x = 11 two keyframes later
+    arrays = {}
+    for k, m in enumerate((frame0, frame1)):
+        arrays[f"occ_loc_{k}"] = np.argwhere(m)
+        arrays[f"sem_pred_{k}"] = np.full(int(m.sum()), CAR)
+    np.savez(tmp_path / "t0.npz", **arrays)
+
+    (s0, i0, sc0), (s1, i1, _) = detector_boxes(infos, boxes, str(tmp_path), [0, 2])(0, [0, 1])
+    assert set(np.unique(i0[car_at(8.2, 11.8)])) == {1} and sc0 == {1: 0.9}
+    assert set(np.unique(i0[car_at(-21.8, -18.2)])) == {0}
+    assert set(np.unique(i1[frame1])) == {1}
+    boxes["t0"]["future_exist"][0] = 0.1                    # the token expects its object gone by then
+    (_, i1, _), = detector_boxes(infos, boxes, str(tmp_path), [0, 2])(0, [1])
+    assert not i1.any()
+
+
 def test_rigid_propagation_moves_the_0s_mask_onto_the_models_centroid(tmp_path):
     from baselines import rigid_propagation
 
@@ -215,3 +249,223 @@ def test_head_plus_components_keeps_the_heads_ids_and_splits_the_rest(tmp_path):
     assert sem[3:5] == [PED, PED] and ids[3] == ids[4] >= COMPONENT_IDS and ids[3] != ids[5]
     assert run(min_voxels=1, gt_root=str(tmp_path / "gt"), relabel_from="thing")[1][3:5] == [0, 0]
     assert run(min_voxels=1, gt_root=str(tmp_path / "gt"), relabel_from="stuff")[0][3:5] == [PED, PED]
+
+
+def test_painted_boxes_complete_the_heads_object_and_add_the_ones_it_has_no_voxels_for(tmp_path):
+    """b3 --paint (10 Nov): the forecast holds the rear 70% of a car under the head's ID 7 and nothing of a second car.
+    Painted beside the head's IDs ('own'), the first box joins ID 7 and fills the rest of its grown box, the second
+    gets an ID of its own on exactly the voxels whose centres lie in its box grown by 0.2 m per side. Painted alone
+    ('only'), the head's ID is gone and both boxes carry their own."""
+    from baselines import PAINT_IDS, detector_boxes
+
+    c = voxel_centers((200, 200, 16)).reshape(200, 200, 16, 3)
+
+    def block(x0, x1, y=0.8, z0=0.0, z1=1.2):
+        return (c[..., 0] > x0) & (c[..., 0] < x1) & (abs(c[..., 1]) < y) & (c[..., 2] > z0) & (c[..., 2] < z1)
+
+    infos = [{"scene_name": "s", "token": "t0", "timestamp": 0, "pose": pose()}]
+    boxes = {"t0": dict(centres=np.array([[-20.0, 0.0, 0.6], [10.0, 0.0, 0.6]]), yaw=np.zeros(2),
+                        wlh=np.array([[2.0, 3.8, 1.4], [2.0, 3.8, 1.4]]), classes=np.array([TRUCK, CAR]),
+                        scores=np.array([0.5, 0.9]), future_centres=np.zeros((2, 0, 3)), future_yaw=np.zeros((2, 0)),
+                        future_exist=np.zeros((2, 0)))}
+    rear = block(7.9, 11.0, y=1.2, z0=-0.3, z1=1.5)        # the rear 70% of the grown box
+    np.savez(tmp_path / "t0.npz", occ_loc_0=np.argwhere(rear), sem_pred_0=np.full(int(rear.sum()), CAR),
+             inst_pred_0=np.full(int(rear.sum()), 7))
+    grown = [block(x - 2.1, x + 2.1, y=1.2, z0=-0.3, z1=1.5) for x in (10.0, -20.0)]      # each box grown by 0.2 m
+    assert grown[0].sum() == 10 * 6 * 4 and rear.sum() == 7 * 6 * 4   # no voxel centre on a box face
+
+    (sem, inst, scores), = detector_boxes(infos, boxes, str(tmp_path), [0], paint="own")(0, [0])
+    assert set(np.unique(inst[grown[0]])) == {7} and (sem[grown[0]] == CAR).all()
+    assert set(np.unique(inst[grown[1]])) == {PAINT_IDS + 1} and (sem[grown[1]] == TRUCK).all()
+    assert (inst > 0).sum() == grown[0].sum() + grown[1].sum() and scores[PAINT_IDS + 1] == 0.5
+
+    (sem, inst, _), = detector_boxes(infos, boxes, str(tmp_path), [0], paint="only")(0, [0])
+    assert set(np.unique(inst[grown[0]])) == {PAINT_IDS + 2} and set(np.unique(inst[grown[1]])) == {PAINT_IDS + 1}
+    assert (inst > 0).sum() == grown[0].sum() + grown[1].sum()
+
+
+def test_painted_boxes_keep_one_id_over_the_forecast_and_tokens_paint_under_their_own_ids(tmp_path):
+    """Two frames, the ego standing still. Without token indices, the car's box joins the head's ID 13 at 0 s, where
+    the head holds its rear; two keyframes later the head holds nothing of it, and the painted car still carries 13
+    (not an ID of its own: that would be an ID switch). With token indices (the head's own tokens: token 12 gave ID
+    13, token 40 would give 41), the boxes paint under those IDs; 'new' then adds only the truck, whose token holds no
+    voxel, and leaves the car as the head claimed it."""
+    from baselines import PAINT_IDS, detector_boxes
+
+    c = voxel_centers((200, 200, 16)).reshape(200, 200, 16, 3)
+
+    def block(x0, x1, y=1.2, z0=-0.3, z1=1.5):
+        return (c[..., 0] > x0) & (c[..., 0] < x1) & (abs(c[..., 1]) < y) & (c[..., 2] > z0) & (c[..., 2] < z1)
+
+    infos = [{"scene_name": "s", "token": f"t{n}", "timestamp": n * 500_000, "pose": pose()} for n in range(3)]
+    centres = np.array([[-20.0, 0.0, 0.6], [10.0, 0.0, 0.6]])
+    b = dict(centres=centres, yaw=np.zeros(2), wlh=np.array([[2.0, 3.8, 1.4], [2.0, 3.8, 1.4]]),
+             classes=np.array([TRUCK, CAR]), scores=np.array([0.5, 0.9]), future_centres=centres[:, None],
+             future_yaw=np.zeros((2, 1)), future_exist=np.ones((2, 1)))
+    rear, car, truck = block(7.9, 11.0), block(7.9, 12.1), block(-22.1, -17.9)
+    np.savez(tmp_path / "t0.npz", occ_loc_0=np.argwhere(rear), sem_pred_0=np.full(int(rear.sum()), CAR),
+             inst_pred_0=np.full(int(rear.sum()), 13), occ_loc_1=np.zeros((0, 3), int), sem_pred_1=np.zeros(0, int),
+             inst_pred_1=np.zeros(0, int))
+
+    frames = detector_boxes(infos, {"t0": b}, str(tmp_path), [0, 2], paint="own")(0, [0, 1])
+    for _, inst, _ in frames:
+        assert set(np.unique(inst[car])) == {13} and set(np.unique(inst[truck])) == {PAINT_IDS + 1}
+
+    b["tokens"] = np.array([40, 12])
+    (_, i0, scores), (_, i1, _) = detector_boxes(infos, {"t0": b}, str(tmp_path), [0, 2], paint="own")(0, [0, 1])
+    assert set(np.unique(i0[car])) == {13} and set(np.unique(i0[truck])) == {41} and scores == {41: 0.5, 13: 0.9}
+    assert set(np.unique(i1[car])) == {13} and set(np.unique(i1[truck])) == {41}
+    (_, i0, _), (_, i1, _) = detector_boxes(infos, {"t0": b}, str(tmp_path), [0, 2], paint="new")(0, [0, 1])
+    assert set(np.unique(i0[rear])) == {13} and (i0[car & ~rear] == 0).all() and set(np.unique(i0[truck])) == {41}
+    assert set(np.unique(i1[car])) == {13} and set(np.unique(i1[truck])) == {41}   # the head holds neither there
+
+
+def test_new_only_painting_still_completes_the_boxes_below_a_volume(tmp_path):
+    """b3 --paint new --paint-complete 4 (10 Nov): the head's tokens hold the rear of a car (ID 13) and the lower half
+    of a pedestrian (ID 6). The pedestrian's box (0.7 x 0.7 x 1.5 m: 0.7 m^3) is completed under its token's ID; the
+    car's (10.6 m^3) paints nothing, as with 'new' alone, where the pedestrian stays half too."""
+    from baselines import detector_boxes
+
+    c = voxel_centers((200, 200, 16)).reshape(200, 200, 16, 3)
+
+    def block(x0, x1, y, z0, z1):
+        return (c[..., 0] > x0) & (c[..., 0] < x1) & (abs(c[..., 1]) < y) & (c[..., 2] > z0) & (c[..., 2] < z1)
+
+    infos = [{"scene_name": "s", "token": "t0", "timestamp": 0, "pose": pose()}]
+    b = dict(centres=np.array([[10.0, 0.0, 0.6], [-10.0, 0.0, 0.6]]), yaw=np.zeros(2),
+             wlh=np.array([[2.0, 3.8, 1.4], [0.7, 0.7, 1.5]]), classes=np.array([CAR, PED]),
+             scores=np.array([0.9, 0.6]), future_centres=np.zeros((2, 0, 3)), future_yaw=np.zeros((2, 0)),
+             future_exist=np.zeros((2, 0)), tokens=np.array([12, 5]))
+    rear, car = block(7.9, 11.0, 1.2, -0.3, 1.5), block(7.9, 12.1, 1.2, -0.3, 1.5)
+    legs, person = block(-10.55, -9.45, 0.55, -0.35, 0.6), block(-10.55, -9.45, 0.55, -0.35, 1.55)
+    assert legs.sum() == 2 * 2 * 2 and person.sum() == 2 * 2 * 4        # the pedestrian's box grown by 0.2 m per side
+    held = rear | legs
+    np.savez(tmp_path / "t0.npz", occ_loc_0=np.argwhere(held), sem_pred_0=np.where(rear[held], CAR, PED),
+             inst_pred_0=np.where(rear[held], 13, 6))
+
+    (sem, inst, _), = detector_boxes(infos, {"t0": b}, str(tmp_path), [0], paint="new", complete_below=4.0)(0, [0])
+    assert (inst == 6).sum() == person.sum() and (inst[person] == 6).all() and (sem[person] == PED).all()
+    assert (inst == 13).sum() == rear.sum() and (inst[car & ~rear] == 0).all()
+    (_, inst, _), = detector_boxes(infos, {"t0": b}, str(tmp_path), [0], paint="new")(0, [0])
+    assert (inst == 6).sum() == legs.sum() and (inst == 13).sum() == rear.sum()
+
+
+def test_saved_baseline_output_reads_back_as_the_same_prediction(tmp_path):
+    """--save-dir: a baseline's dense output written per sample reads back through eval_panoptic.preds_from_file as
+    the same classes, IDs and scores, a painted ID (50000 + n) included, and only the occupied voxels are stored."""
+    from baselines import PAINT_IDS, saving
+    from eval_panoptic import preds_from_file
+
+    rng = np.random.default_rng(0)
+    frames = []
+    for _ in range(2):
+        sem = np.full((200, 200, 16), 17, dtype=np.int64)
+        inst = np.zeros((200, 200, 16), dtype=np.int64)
+        loc = tuple(rng.integers(0, [200, 200, 16], (500, 3)).T)
+        sem[loc] = rng.integers(1, 17, 500)
+        thing = sem[loc] <= 10
+        inst[tuple(a[thing] for a in loc)] = rng.choice([3, 41, PAINT_IDS + 7], int(thing.sum()))
+        frames.append((sem, inst, {3: 0.9, 41: 0.5, PAINT_IDS + 7: 0.25}))
+    infos = [{"scene_name": "s", "token": "tok"}]
+    out = saving(lambda i, ks: [frames[k] for k in ks], infos, str(tmp_path / "preds"))(0, [0, 1])
+    assert out[0][0] is frames[0][0]
+    with np.load(tmp_path / "preds" / "tok.npz") as d:
+        assert len(d["occ_loc_0"]) == (frames[0][0] != 17).sum()
+    for (sem, inst, scores), (s2, i2, sc2) in zip(frames, preds_from_file(str(tmp_path / "preds" / "tok.npz"), [0, 1])):
+        assert np.array_equal(sem, s2) and np.array_equal(inst, i2)
+        assert set(sc2) == set(scores) and all(abs(sc2[k] - v) < 1e-6 for k, v in scores.items())
+
+
+# ------------------------------------------------------------------ b7: DBSCAN on the forecast (16 Nov)
+def partition(inst):
+    """The grouping of a frame's voxels with an ID, independent of the numbers: a set of frozensets of voxels."""
+    out = {}
+    for v in zip(*np.nonzero(inst)):
+        out.setdefault(int(inst[v]), set()).add(tuple(int(a) for a in v))
+    return {frozenset(g) for g in out.values()}
+
+
+def test_dbscan_eps_is_in_metres_joins_the_pieces_of_a_class_and_never_crosses_classes():
+    """Car A fills x 1-2, y 1-2 at z 1 (4 voxels); car piece B fills x 4, y 1-2 (2 voxels), one empty voxel away: their
+    nearest centres are 2 voxels = 0.8 m apart. A pedestrian voxel at x 5, y 1 touches B. eps 0.7 m: A, B and the
+    pedestrian are three clusters (sizes 4, 2, 1); eps 0.9 m: A and B are one car (6), the pedestrian stays apart."""
+    from baselines import dbscan_clusters
+    sem = np.full(SHAPE, FREE_CLASS, np.int64)
+    sem[1:3, 1:3, 1] = CAR
+    sem[4, 1:3, 1] = CAR
+    sem[5, 1, 1] = PED
+    inst, sizes = dbscan_clusters(sem, 0.7, 1)
+    assert sorted(sizes.values()) == [1, 2, 4] and inst[1, 1, 1] != inst[4, 1, 1] != inst[5, 1, 1]
+    inst, sizes = dbscan_clusters(sem, 0.9, 1)
+    assert sorted(sizes.values()) == [1, 6] and inst[1, 1, 1] == inst[4, 2, 1] != inst[5, 1, 1]
+    assert set(sizes) == set(np.unique(inst[inst > 0]).tolist()) == {1, 2}      # numbered 1..n without gaps
+    assert np.all(inst[sem == FREE_CLASS] == 0)
+
+
+def test_dbscan_min_samples_leaves_stray_voxels_and_thin_clusters_without_an_id():
+    """A 2 x 2 car block: within 0.7 m of each of its voxels lie the voxel itself and the other three (0.4, 0.4,
+    0.57 m), 4 in all, so it is a cluster up to min_samples 4 and noise from 5. A stray car voxel far away has only
+    itself: noise from min_samples 2. The same for a 2 x 2 pedestrian block and a stray pedestrian voxel, a class
+    clustered after the car's. Noise voxels get ID 0 in every class."""
+    from baselines import dbscan_clusters
+    sem = np.full(SHAPE, FREE_CLASS, np.int64)
+    sem[1:3, 1:3, 1] = CAR
+    sem[8, 8, 1] = CAR
+    sem[5:7, 5:7, 1] = PED
+    sem[8, 1, 1] = PED
+    assert sorted(dbscan_clusters(sem, 0.7, 1)[1].values()) == [1, 1, 4, 4]
+    inst, sizes = dbscan_clusters(sem, 0.7, 2)
+    assert sizes == {1: 4, 2: 4} and inst[8, 8, 1] == 0 and inst[8, 1, 1] == 0
+    assert np.all(inst[1:3, 1:3, 1] == 1) and np.all(inst[5:7, 5:7, 1] == 2)
+    assert list(dbscan_clusters(sem, 0.7, 4)[1].values()) == [4, 4]
+    inst, sizes = dbscan_clusters(sem, 0.7, 5)
+    assert sizes == {} and not inst.any()
+
+
+def test_dbscan_at_0_7_m_is_the_26_neighbourhood_and_at_0_5_m_the_6_neighbourhood():
+    """On a random sparse grid of three thing classes and a stuff class, DBSCAN with min_samples 1 groups the voxels
+    exactly as scipy's connected components: eps 0.7 m (corner neighbours at 0.69 m, the next distance 0.8 m) as B2's
+    26-neighbourhood, eps 0.5 m (face neighbours at 0.4 m, edges at 0.57 m) as the 6-neighbourhood."""
+    from scipy import ndimage
+    from baselines import dbscan_clusters
+    rng = np.random.default_rng(0)
+    sem = np.full((16, 16, 6), FREE_CLASS, np.int64)
+    pick = rng.random(sem.shape)
+    sem[pick < 0.12] = CAR
+    sem[(pick >= 0.12) & (pick < 0.2)] = PED
+    sem[(pick >= 0.2) & (pick < 0.25)] = TRUCK
+    sem[(pick >= 0.25) & (pick < 0.3)] = 11                                  # stuff: never clustered
+    assert partition(dbscan_clusters(sem, 0.7, 1)[0]) == partition(components(sem)[0])
+    six = np.zeros(sem.shape, np.int64)
+    for n, c in enumerate((CAR, PED, TRUCK)):
+        lab, _ = ndimage.label(sem == c)                                     # scipy's default: faces only
+        six = np.where(lab > 0, lab + 1000 * (n + 1), six)
+    assert partition(dbscan_clusters(sem, 0.5, 1)[0]) == partition(six)
+    assert len(partition(dbscan_clusters(sem, 0.5, 1)[0])) > len(partition(components(sem)[0]))   # the two differ
+
+
+def test_b7_links_its_clusters_over_the_frames_as_b2_does(tmp_path):
+    """Two frames at the same pose. At 0 s a car is cut in two (x 100-101 and x 103-104 at y 100, z 2, a one-voxel
+    gap: 0.8 m); at 1 s it is whole (x 100-104). eps 0.9 m: one ID for the car in both frames. eps 0.7 m (B2): two IDs
+    at 0 s; at 1 s the whole car (5 voxels) overlaps each piece by 2 (IoU 2 / 5), takes the first piece's ID by the
+    greedy rule (the stable order of equal IoUs), and the second piece's ID ends at 0 s."""
+    from baselines import dbscan_clusters, semantics_components
+    from eval_panoptic import GRID
+    def frame(xs):
+        return np.array([(x, 100, 2) for x in xs], np.int64), np.full(len(xs), CAR)
+    loc0, sem0 = frame([100, 101, 103, 104])
+    loc1, sem1 = frame([100, 101, 102, 103, 104])
+    np.savez(tmp_path / "t0.npz", occ_loc_0=loc0, sem_pred_0=sem0, inst_pred_0=np.zeros(4, np.int64),
+             occ_loc_1=loc1, sem_pred_1=sem1, inst_pred_1=np.zeros(5, np.int64))
+    infos = [{"scene_name": "s", "token": "t0", "pose": pose()}, {"scene_name": "s", "token": "t1", "pose": pose()}]
+
+    def run(eps):
+        preds = semantics_components(infos, str(tmp_path), [0, 1],
+                                     cluster=lambda sem: dbscan_clusters(sem, eps, 1))(0, [0, 1])
+        return [[int(inst[tuple(v)]) for v in loc] for (_, inst, _), loc in zip(preds, (loc0, loc1))], preds
+    (ids0, ids1), preds = run(0.9)
+    assert len(set(ids0)) == 1 and set(ids1) == set(ids0) and ids0[0] > 0
+    assert preds[0][2] == {ids0[0]: 4.0} and preds[1][2] == {ids0[0]: 5.0}     # score = cluster size
+    (ids0, ids1), _ = run(0.7)
+    assert ids0[0] == ids0[1] != ids0[2] == ids0[3] and set(ids1) == {ids0[0]}
+    assert GRID[0] > 104

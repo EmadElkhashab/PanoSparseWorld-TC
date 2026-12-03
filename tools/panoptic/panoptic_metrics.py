@@ -9,8 +9,16 @@ Implements, on voxel grids:
   * AP at IoU thresholds 0.1 / 0.2 / 0.3 per frame (GUIDE / LighTROcc protocol),
     confidence-ranked greedy matching, COCO-style 101-point interpolation.
   * ID switches per GT instance.
- 
-Not here yet: RayPQ (needs SparseOcc's ray casting) and OccSTQ (TrackOcc).
+  * OccSTQ (TrackOcc, Chen et al. 2025, after STQ of STEP, Weber et al. 2021), with no
+    IoU threshold and no matching. OccAQ: for every GT track, the sum over the predicted
+    tracks it overlaps of TPA * IoU (TPA: the voxels they share over the sequence),
+    divided by the track's size, averaged over all GT tracks. Tracks are the thing voxels
+    with an ID, whatever their class (misclassification only costs OccSQ); predictions on
+    GT void are dropped. OccSQ: mIoU over classes 0-16, as Occ3D's. OccSTQ =
+    sqrt(OccAQ * OccSQ). Per horizon both use that frame alone; overall, OccAQ uses each
+    whole sequence and OccSQ all frames.
+
+Not here yet: RayPQ (needs SparseOcc's ray casting).
  
 Conventions (Occ3D-nuScenes):
   sem   int array (X, Y, Z): class per voxel, 17 = free.
@@ -139,6 +147,23 @@ def _overlaps(gt: Segments, pr: Segments):
     return gi, pi, iou, void_overlap
  
  
+def _association(g_ids: np.ndarray, p_ids: np.ndarray, pair_g: np.ndarray, pair_p: np.ndarray) -> Tuple[float, int]:
+    """OccAQ's terms: the sum over GT tracks of sum_p TPA * IoU / |g|, and the number of GT tracks.
+
+    g_ids / p_ids: the track ID of every GT / predicted track voxel; pair_g / pair_p: both
+    IDs of every voxel that is in a track of each.
+    """
+    gu, g_size = np.unique(g_ids, return_counts=True)
+    if not len(gu) or not len(pair_g):
+        return 0.0, len(gu)
+    pu, p_size = np.unique(p_ids, return_counts=True)
+    n = int(pu[-1]) + 1
+    keys, tpa = np.unique(pair_g * n + pair_p, return_counts=True)
+    gi, pi = np.searchsorted(gu, keys // n), np.searchsorted(pu, keys % n)
+    score = tpa * tpa / (g_size[gi] + p_size[pi] - tpa)
+    return float((np.bincount(gi, weights=score, minlength=len(gu)) / g_size).sum()), len(gu)
+
+
 def _ap_101(scores: np.ndarray, tps: np.ndarray, n_gt: int) -> float:
     """COCO-style 101-point interpolated AP."""
     if n_gt == 0:
@@ -232,6 +257,9 @@ class PanopticForecastEvaluator:
         self.ap_ngt: Dict[object, int] = {}
         self.id_switches = 0
         self.gt_tracks = 0
+        self.conf: Dict[object, np.ndarray] = {}  # per horizon: GT class x predicted class, valid voxels
+        self.aq: Dict[object, List[float]] = {}  # per horizon: [OccAQ's sum, GT tracks], frame by frame
+        self.aq_seq = [0.0, 0]  # the same over whole sequences
  
     # ------------------------------------------------------------------ frames
     def _frame(self, gt: Segments, pr: Segments, horizon, scores: Mapping[int, float]):
@@ -294,6 +322,33 @@ class PanopticForecastEvaluator:
                 if hit:
                     used.add(best_g)
                 recs[t].append((float(scores.get(int(pr.inst[p]), 1.0)), int(hit)))
+
+    def _stq_frame(self, gs, gi, ps, pi, valid, horizon):
+        """OccSQ's confusion and OccAQ's terms for one frame; returns its track voxels for the sequence."""
+        gs, gi, ps, pi = (np.asarray(a).reshape(-1).astype(np.int64) for a in (gs, gi, ps, pi))
+        v = np.ones(gs.shape, dtype=bool) if valid is None else np.asarray(valid).reshape(-1).astype(bool)
+        k = self.num_classes
+        conf = self.conf.setdefault(horizon, np.zeros((k, k), dtype=np.int64))
+        conf += np.bincount(gs[v] * k + ps[v], minlength=k * k).reshape(k, k)
+        things = np.asarray(self.things, dtype=np.int64)
+        g_thing = v & np.isin(gs, things)
+        g_trk = g_thing & (gi > 0)
+        p_trk = v & np.isin(ps, things) & (pi > 0) & ~(g_thing & (gi <= 0))  # not on GT void
+        both = g_trk & p_trk
+        trk = (gi[g_trk], pi[p_trk], gi[both], pi[both])
+        acc = self.aq.setdefault(horizon, [0.0, 0])
+        s, n = _association(*trk)
+        acc[0] += s
+        acc[1] += n
+        return trk
+
+    def _stq(self, conf: np.ndarray, aq_sum: float, n_tracks: int) -> Dict[str, float]:
+        inter = np.diag(conf).astype(np.float64)
+        union = conf.sum(0) + conf.sum(1) - inter
+        iou = np.delete(inter / np.where(union > 0, union, np.nan), FREE_CLASS)  # NaN: class absent
+        sq = float(np.nanmean(iou)) if np.isfinite(iou).any() else float("nan")
+        aq = aq_sum / n_tracks if n_tracks else float("nan")
+        return {"OccSTQ": float(np.sqrt(aq * sq)), "OccAQ": float(aq), "OccSQ": sq}
  
     # --------------------------------------------------------------- sequences
     def add_sequence(
@@ -323,10 +378,12 @@ class PanopticForecastEvaluator:
  
         id_map: Dict[int, int] = {}  # GT instance ID -> last matched predicted ID
         seen_gt = set()
+        trks = []
         for t in range(T):
             gt = extract_segments(gt_sem[t], gt_inst[t], valid[t], self.things, self.stuff, True, self.num_classes)
             pr = extract_segments(pred_sem[t], pred_inst[t], valid[t], self.things, self.stuff, False, self.num_classes)
             matches, matched_g, matched_p, void_overlap = self._frame(gt, pr, horizons[t], scores_t[t])
+            trks.append(self._stq_frame(gt_sem[t], gt_inst[t], pred_sem[t], pred_inst[t], valid[t], horizons[t]))
  
             # VPQ over things, FIERY-style temporal consistency.
             tp_g, tp_p = set(), set()
@@ -357,6 +414,10 @@ class PanopticForecastEvaluator:
                     continue
                 self.vpq.fp[pr.cls[p]] += 1
         self.gt_tracks += len(seen_gt)
+        if trks:
+            s, n = _association(*(np.concatenate(a) for a in zip(*trks)))
+            self.aq_seq[0] += s
+            self.aq_seq[1] += n
 
     def merge(self, other: "PanopticForecastEvaluator") -> None:
         """Add the counts of an evaluator that scored other sequences (e.g. a worker's).
@@ -374,6 +435,13 @@ class PanopticForecastEvaluator:
             self.ap_ngt[h] = self.ap_ngt.get(h, 0) + n
         self.id_switches += other.id_switches
         self.gt_tracks += other.gt_tracks
+        for h, c in other.conf.items():
+            self.conf[h] = self.conf[h] + c if h in self.conf else c.copy()
+        for h, (s, n) in other.aq.items():
+            acc = self.aq.setdefault(h, [0.0, 0])
+            acc[0] += s
+            acc[1] += n
+        self.aq_seq = [self.aq_seq[0] + other.aq_seq[0], self.aq_seq[1] + other.aq_seq[1]]
  
     # ----------------------------------------------------------------- results
     def compute(self) -> Dict[str, object]:
@@ -397,9 +465,13 @@ class PanopticForecastEvaluator:
                 aps.append(ap)
             res["AP"] = float(np.nanmean(aps)) if not all(np.isnan(aps)) else float("nan")
             res["PQ_per_class"] = c.per_class(self.things + self.stuff, self.names)
+            if h in self.conf:
+                res.update(self._stq(self.conf[h], *self.aq[h]))
             per_h[h] = res
         vpq = self.vpq.summary(self.things)
+        stq = self._stq(sum(self.conf.values()), *self.aq_seq) if self.conf else {}
         return {
+            **stq,
             "per_horizon": per_h,
             "VPQ": vpq["PQ"],
             "VPQ_SQ": vpq["SQ"],
@@ -412,12 +484,17 @@ class PanopticForecastEvaluator:
  
 def format_results(res: Dict[str, object]) -> str:
     """Compact text table for logs."""
-    lines = ["horizon     PQ    SQ    RQ  PQ_th PQ_st    AP"]
+    nan = float("nan")
+    lines = ["horizon     PQ    SQ    RQ  PQ_th PQ_st    AP OccAQ OccSQ"]
     for h, r in res["per_horizon"].items():
         lines.append(
             f"{str(h):>7} {100*r['PQ']:6.1f}{100*r['SQ']:6.1f}{100*r['RQ']:6.1f}"
             f"{100*r['PQ_th']:6.1f}{100*r['PQ_st']:6.1f}{100*r['AP']:6.1f}"
+            f"{100*r.get('OccAQ', nan):6.1f}{100*r.get('OccSQ', nan):6.1f}"
         )
+    if "OccSTQ" in res:
+        lines.append(f"OccSTQ {100*res['OccSTQ']:.1f}   OccAQ {100*res['OccAQ']:.1f}   OccSQ {100*res['OccSQ']:.1f}"
+                     "   (whole forecasts, no IoU threshold)")
     lines.append(f"VPQ {100*res['VPQ']:.1f}   ID switches {res['id_switches']} "
                  f"({100*res['id_switch_rate']:.1f}% of GT tracks)")
     return "\n".join(lines)

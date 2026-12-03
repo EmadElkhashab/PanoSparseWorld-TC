@@ -1,5 +1,6 @@
 """Quick val check of a panoptic checkpoint on the first N consecutive val samples: mIoU / IoU per
-horizon (camera mask, like eval_miou) and panoptic metrics. "merged mIoU" scores the panoptic output,
+horizon (camera mask, like eval_miou) and panoptic metrics. A config's pb_root (3 Nov) scores PanoBench's labels inside
+their valid masks, where the mIoU equals eval_panobench.py's (both leave out classes absent from the ground truth). "merged mIoU" scores the panoptic output,
 whose classes a confident query may set; "trunk mIoU", printed last, scores the trunk's own forecast
 before that merge, which is what tools/panoptic/train_watch.sh guards. Run from the repo root:
 python tools/panoptic/quick_eval.py <config> <checkpoint> <N>"""
@@ -36,7 +37,8 @@ for i in range(n):
     with torch.no_grad():
         outs.append(model(return_loss=False, rescale=True, **data))
 
-res = evaluate(infos, 'data/nuscenes/occ3d_panoptic_tc', steps,
+gt_root = cfg.get('pb_root', 'data/nuscenes/occ3d_panoptic_tc')
+res = evaluate(infos, gt_root, steps,
                lambda i, ks: [pred_from_sparse(outs[i][k]) for k in ks], indices=range(n))
 miou, trunk_miou = [], []
 for k, step in enumerate(steps):
@@ -46,8 +48,8 @@ for k, step in enumerate(steps):
         j = i + step
         if j >= len(infos) or any(infos[i + s]['scene_name'] != infos[i]['scene_name'] for s in range(1, step + 1)):
             continue
-        gt = np.load(f'data/nuscenes/occ3d_panoptic_tc/{infos[j]["scene_name"]}/{infos[j]["token"]}/labels.npz')
-        masks = gt['semantics'], gt['mask_lidar'].astype(bool), gt['mask_camera'].astype(bool)
+        sem, _, visible = load_gt(gt_root, infos[j])  # the camera mask, or PanoBench's valid mask
+        masks = sem, visible, visible
         pred = pred_from_sparse(outs[i][k])[0].astype(np.uint8)
         for m in (sem_m, occ_m):
             m.add_batch(pred, *masks)

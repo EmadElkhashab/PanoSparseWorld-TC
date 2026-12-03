@@ -15,6 +15,14 @@ depth_bins (31 Oct) the head also predicts how far the first surface on each cel
 labels' depths with image_depth_weight), and every voxel reads, from the views that see it, the probability that the
 surface lies at its depth, in front of it or beyond it (then the voxel is visible free space), and the class
 probabilities weighted by the first, so the image's evidence sits on one voxel of the ray instead of all of them.
+With trunk_grad_inputs (31 Oct, the end-to-end designs) its losses reach the trunk through what it reads: 'feat' the
+anchor features, 'sem' the class scores (default: neither, the trunk detached as before).
+
+With loop_layers (18 Nov, design 9r; the supervisor's note to train the add-ons inside SparseWorld-TC's loop, and
+OPUS-V2's point-voxel module supervised after every decoder stage) the refiner also reads the points, class scores and
+anchor features of those earlier layers of the trunk's decoder (layer 2 has 16 points per anchor, 3 has 32, 4 has 64;
+the last, 5, 128) and adds its losses there, with its own weights and loop_weight per layer (loop_loss); the gradient
+reaches each layer's anchor features as trunk_grad_inputs lets it at the last. Inference reads the last layer only.
 
 At inference it post-processes the panoptic output of any instance head (refine): voxels it calls free are dropped
 (also those the head gave an ID: the head's bloat), voxels it calls occupied are added with its class, and an added
@@ -28,6 +36,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from mmcv.runner import BaseModule
 from mmdet.models import HEADS
+
+from .tube_head import grad_scale
 
 FREE = 17
 
@@ -69,9 +79,14 @@ class VoxelRefiner(BaseModule):
                  class_weights=None, occ_weight=1.0, cls_weight=1.0, num_things=10, test_cfg=None, init_cfg=None,
                  lovasz_weight=0.0, image_dims=0, image_level=0, image_in_dims=256, num_views=6, image_frames=1,
                  pc_range=(-40.0, -40.0, -1.0, 40.0, 40.0, 5.4), image_head=0, image_seg_weight=0.0, depth_bins=0,
-                 depth_range=(1.0, 57.0), image_depth_weight=0.0):
+                 depth_range=(1.0, 57.0), image_depth_weight=0.0, trunk_grad_inputs=(), loop_layers=(), loop_weight=1.0,
+                 loop_checkpoint=True):
         super().__init__(init_cfg)
+        # design 9r (18 Nov); loop_checkpoint recomputes the earlier layers' passes in the backward pass instead of
+        # keeping their activations (about 1.5 GB each), so a training keeps room for its epoch scores beside it
+        self.loop_layers, self.loop_weight, self.loop_checkpoint = tuple(loop_layers), float(loop_weight), loop_checkpoint
         self.num_classes, self.grid, self.num_things = num_classes, tuple(grid), num_things
+        self.trunk_grad_inputs = tuple(trunk_grad_inputs)
         self.occ_weight, self.cls_weight = occ_weight, cls_weight
         # image_dims (29 Oct): with perfect classes on the forecast's object voxels, a head that only groups them could
         # reach VPQ 31.8 instead of 14.4 (full val, 25% refiner, baselines.py ub --relabel --shell 1.8 --fp-segments)
@@ -137,9 +152,12 @@ class VoxelRefiner(BaseModule):
     def _volume(self, outs):
         """Per voxel of every frame: mean class probabilities, log point count and mean projected anchor feature of
         the trunk's final points in it, heights folded into channels: [N, (S + 1 + F) * Z, X, Y], N = T * B."""
+        def trunk(x, name):  # detached unless trunk_grad_inputs lets the gradient through
+            return grad_scale(x.float(), 1.0 if name in self.trunk_grad_inputs else 0.0)
+
         pts = outs['all_refine_pts'][-1].detach().float().clamp(0, 1)                    # [N, A, P, 3]
-        probs = outs['all_cls_scores'][-1].detach().float().sigmoid()                    # [N, A, P, S]
-        feats = self.feat_proj(outs['query_feat'].detach().float())                      # [N, A, F]
+        probs = trunk(outs['all_cls_scores'][-1], 'sem').sigmoid()                       # [N, A, P, S]
+        feats = self.feat_proj(trunk(outs['query_feat'], 'feat'))                        # [N, A, F]
         N, A, P, _ = pts.shape
         X, Y, Z = self.grid
         size = pts.new_tensor(self.grid)
@@ -289,9 +307,14 @@ class VoxelRefiner(BaseModule):
     def refined(self, outs):
         """What a head on the refined voxels reads (VoxelMaskHead): BEV features, occupancy and class probabilities,
         and the occupied voxels (occ_thr), all frame-major [N, ...]."""
-        bev, occ, cls = self.features(outs)
-        occ = occ.sigmoid()
-        return dict(bev=bev, occ=occ, cls=cls.softmax(1), occupied=occ > self.test_cfg['occ_thr'])
+        return self.as_refined(*self.features(outs))
+
+    def as_refined(self, bev, occ_logit, cls_logit, grad=1.0):
+        """refined's dict from features' outputs, with their gradients (a head that trains the refiner too), scaled by
+        grad (0 detaches: the head's masks crowded out the refiner's own losses in d1, 1 Nov)."""
+        bev, occ_logit, cls_logit = (grad_scale(x, grad) for x in (bev, occ_logit, cls_logit))
+        occ = occ_logit.sigmoid()
+        return dict(bev=bev, occ=occ, cls=cls_logit.softmax(1), occupied=(occ > self.test_cfg['occ_thr']).detach())
 
     @torch.no_grad()
     def refine_occupancy(self, results, refined):
@@ -304,13 +327,14 @@ class VoxelRefiner(BaseModule):
         return results
 
     # ------------------------------------------------------------------ training
-    def loss(self, outs, voxel_semantics, mask_camera=None, gt_seg_2d=None, gt_depth_2d=None):
+    def loss(self, outs, voxel_semantics, mask_camera=None, gt_seg_2d=None, gt_depth_2d=None, logits=None):
         """BCE on occupancy and class-weighted CE on the occupied voxels (with lovasz_weight also Lovasz-softmax), all on
         the camera-visible voxels. voxel_semantics / mask_camera: [N, X, Y, Z], frame-major as the trunk's outputs.
         With image_seg_weight also the 2D head's class-weighted CE against gt_seg_2d [B, num_views, h, w], the labels
         rendered into the current views (255: no voxel seen); with image_depth_weight its depth head's CE against the
-        bins of gt_depth_2d [B, num_views, h, w], those voxels' depths (_depth_target)."""
-        occ_logit, cls_logit = self(outs)
+        bins of gt_depth_2d [B, num_views, h, w], those voxels' depths (_depth_target). logits: features' occupancy and
+        class logits when they are already computed (one pass for these losses and a head that reads them)."""
+        occ_logit, cls_logit = self(outs) if logits is None else logits
         sem = voxel_semantics.long()
         valid = mask_camera.bool() if mask_camera is not None else torch.ones_like(sem, dtype=torch.bool)
         occupied = sem != FREE
@@ -347,6 +371,34 @@ class VoxelRefiner(BaseModule):
         return losses
 
     # ------------------------------------------------------------------ inference
+    @staticmethod
+    def layer_view(outs, layer):
+        """outs as the refiner reads them, with the trunk decoder's layer `layer` in place of its last: that layer's
+        points, class scores and anchor features (all_query_feats)."""
+        view = dict(outs)
+        view.update(all_refine_pts=[outs['all_refine_pts'][layer]], all_cls_scores=[outs['all_cls_scores'][layer]],
+                    query_feat=outs['all_query_feats'][layer])
+        return view
+
+    def loop_loss(self, outs, voxel_semantics, mask_camera=None):
+        """Design 9r: the refiner's occupancy and class losses on each of loop_layers, scaled by loop_weight, named
+        'loop<layer>.<name>' (mmdet sums every key holding 'loss')."""
+        losses = {}
+        for layer in self.loop_layers:
+            view = self.layer_view(outs, layer)
+            if self.loop_checkpoint and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+
+                def logits_of(pts, cls, feat, view=view):
+                    return self(dict(view, all_refine_pts=[pts], all_cls_scores=[cls], query_feat=feat))
+                logits = checkpoint(logits_of, view['all_refine_pts'][0], view['all_cls_scores'][0],
+                                    view['query_feat'], use_reentrant=False)
+            else:
+                logits = self(view)
+            part = self.loss(view, voxel_semantics, mask_camera, logits=logits)
+            losses.update({f'loop{layer}.{k}': self.loop_weight * v for k, v in part.items()})
+        return losses
+
     @torch.no_grad()
     def refine(self, outs, results):
         """Post-process the panoptic results of one sample (one dict per frame), as described above."""

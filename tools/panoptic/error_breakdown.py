@@ -42,8 +42,11 @@ MISSES = ('unclaimed', 'split', 'class', 'merged', 'bloated', 'partial')
 _JOB = None
 
 
-def frame_counts(sem_p, inst_p, sem_g, inst_g, valid):
-    """Counter of (class, group) for one frame: the true objects' groups and the false positives'."""
+def frame_objects(sem_p, inst_p, sem_g, inst_g, valid):
+    """One frame's true objects and false positives (13 Nov: split out of frame_counts, which counts them, for
+    analysis/moving_breakdown.py): per true object (class, ID, group, best IoU), the best IoU being that of the
+    predicted object segment of its class that overlaps it most (0 if none); per false positive (class, 'on' or
+    'off')."""
     gt = extract_segments(sem_g, inst_g, valid, is_gt=True)
     pr = extract_segments(sem_p, inst_p, valid, is_gt=False)
     gi, pi, iou, void_overlap = _overlaps(gt, pr)
@@ -52,42 +55,51 @@ def frame_counts(sem_p, inst_p, sem_g, inst_g, valid):
     np.add.at(inter, (gt.seg[both], pr.seg[both]), 1)
     iou_m = np.zeros(inter.shape)
     iou_m[gi, pi] = iou
-    matched = (iou_m > 0.5) & (gt.cls[:, None] == pr.cls[None, :])
+    same = gt.cls[:, None] == pr.cls[None, :]
+    matched = (iou_m > 0.5) & same
     matched[0, :] = matched[:, 0] = False
     things = np.asarray(THING_CLASSES)
     sem_flat = np.asarray(sem_p).reshape(-1)
     forecast_thing = np.isin(sem_flat, things)
-    out = Counter()
+    objects, fps = [], []
     for g in np.nonzero(gt.is_thing)[0]:
         c = int(gt.cls[g])
+        best = float((iou_m[g] * (same[g] & pr.is_thing)).max()) if len(pr.cls) else 0.0
         on = gt.seg == g
         cls_on = sem_flat[on & forecast_thing]
         if len(cls_on) * 2 <= gt.area[g] or np.bincount(cls_on).argmax() != c:
-            out[(c, 'forecast')] += 1
-            continue
-        if matched[g].any():
-            out[(c, 'found')] += 1
-            continue
-        row = inter[g] * pr.is_thing
-        if row.sum() * 2 <= gt.area[g]:
-            out[(c, 'unclaimed')] += 1
-            continue
-        p = int(row.argmax())
-        if row[p] * 2 <= gt.area[g]:
-            out[(c, 'split')] += 1
-        elif iou_m[g, p] > 0.5:
-            out[(c, 'class')] += 1
-        elif row[p] * 2 <= pr.area[p] - void_overlap[p]:
-            others = (inter[:, p] * gt.is_thing).sum() - row[p]           # its voxels on other true objects
-            extra = pr.area[p] - void_overlap[p] - row[p]
-            out[(c, 'merged' if others * 2 > extra else 'bloated')] += 1
+            kind = 'forecast'
+        elif matched[g].any():
+            kind = 'found'
         else:
-            out[(c, 'partial')] += 1
+            row = inter[g] * pr.is_thing
+            p = int(row.argmax())
+            if row.sum() * 2 <= gt.area[g]:
+                kind = 'unclaimed'
+            elif row[p] * 2 <= gt.area[g]:
+                kind = 'split'
+            elif iou_m[g, p] > 0.5:
+                kind = 'class'
+            elif row[p] * 2 <= pr.area[p] - void_overlap[p]:
+                others = (inter[:, p] * gt.is_thing).sum() - row[p]           # its voxels on other true objects
+                extra = pr.area[p] - void_overlap[p] - row[p]
+                kind = 'merged' if others * 2 > extra else 'bloated'
+            else:
+                kind = 'partial'
+        objects.append((c, int(gt.inst[g]), kind, best))
     for p in np.nonzero(pr.is_thing)[0]:
         if matched[:, p].any() or pr.area[p] == 0 or void_overlap[p] * 2 > pr.area[p]:
             continue
         col = inter[:, p] * gt.is_thing
-        out[(int(pr.cls[p]), 'on' if col.max() * 2 > pr.area[p] - void_overlap[p] else 'off')] += 1
+        fps.append((int(pr.cls[p]), 'on' if col.max() * 2 > pr.area[p] - void_overlap[p] else 'off'))
+    return objects, fps
+
+
+def frame_counts(sem_p, inst_p, sem_g, inst_g, valid):
+    """Counter of (class, group) for one frame: the true objects' groups and the false positives'."""
+    objects, fps = frame_objects(sem_p, inst_p, sem_g, inst_g, valid)
+    out = Counter((c, kind) for c, _, kind, _ in objects)
+    out.update(fps)
     return out
 
 

@@ -114,3 +114,32 @@ def test_sparse_predictions_become_dense_grids(tmp_path):
              score_ids=np.array([7]), score_vals=np.array([0.9]))
     (sem_f, inst_f, scores_f), = preds_from_file(str(tmp_path / "tok.npz"), [0], SHAPE)
     assert np.array_equal(sem_f, sem) and inst_f.sum() == 0 and scores_f == {7: 0.9}
+
+
+def test_sample_range_reads_all_a_count_or_a_range_and_cuts_at_the_end():
+    from eval_panoptic import sample_range
+    assert sample_range("all", 50) == (0, 50) and sample_range("20", 50) == (0, 20) and sample_range("80", 50) == (0, 50)
+    assert sample_range("10:30", 50) == (10, 30) and sample_range("40:90", 50) == (40, 50)
+
+
+def test_scene_start_is_the_first_sample_of_the_scene_a_range_starts_in():
+    """A range that starts mid-scene first runs that scene's earlier samples (the trunk's feature cache)."""
+    from eval_panoptic import scene_start
+    infos = infos_for(9, 5, 7)
+    assert [scene_start(infos, i) for i in (0, 4, 8, 9, 13, 14, 20)] == [0, 0, 0, 9, 9, 14, 14]
+
+
+def test_two_halves_score_the_protocol_set_once_and_warm_up_only_inside_one_scene():
+    """What infer_sweep.py does with a:b ranges: together the halves score every protocol sample exactly once, and each
+    half's unscored warm-up stays inside the scene its range starts in."""
+    from eval_panoptic import in_protocol, sample_range, scene_start
+    infos = infos_for(9, 5, 12, 7)
+    protocol = [i for i in range(len(infos)) if in_protocol(infos, i, STEPS)]
+    assert protocol == [0, 1, 2, 14, 15, 16, 17, 18, 19, 26]      # scenes of 9, 5 (none), 12 and 7 keyframes
+    scored = []
+    for num in ("0:16", "16:33"):
+        lo, n = sample_range(num, len(infos))
+        first = scene_start(infos, lo)
+        assert {infos[i]["scene_name"] for i in range(first, lo + 1)} == {infos[lo]["scene_name"]}
+        scored += [i for i in range(first, n) if i >= lo and in_protocol(infos, i, STEPS)]
+    assert scored == protocol

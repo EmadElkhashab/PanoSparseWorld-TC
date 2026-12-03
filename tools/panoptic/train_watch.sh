@@ -6,6 +6,8 @@
 # Writes work_dirs/<name>/: launch.log, watch.log, train.done, stopped (if stopped) and all.done.
 # GPUS (default 0,1,2): the training's GPUs, one process each; WATCH_GPU (default 0): the GPU of the epoch scores and
 # the final evaluation (29 Oct: other users' jobs on GPU 0).
+# WATCH_IDLE=1 (10 Nov): an epoch is scored only if no process runs on WATCH_GPU at that moment (another user's GPU,
+# used only when free; the training's own GPU has no room for the score beside it); otherwise it is logged as not scored.
 # FINAL_EVAL=0 skips the final evaluation: val.py runs out of RAM at the end of full val and leaves its dataloader
 # workers behind (29 Oct); infer_sweep.py scores full val instead.
 # Launch detached, e.g. setsid nohup bash tools/panoptic/train_watch.sh ... < /dev/null > /dev/null 2>&1 &
@@ -23,6 +25,11 @@ watchdog() {  # <pid of the training, also its process group>
     while kill -0 "$pid" 2>/dev/null; do
         if [ -f "$W/epoch_$n.pth" ]; then
             sleep 60  # let the checkpoint finish writing
+            if [ "${WATCH_IDLE:-0}" != 0 ] && [ -n "$(nvidia-smi -i "$WATCH_GPU" --query-compute-apps=pid --format=csv,noheader)" ]; then
+                echo "$(date '+%F %T') epoch $n: not scored, GPU $WATCH_GPU is in use" >> "$W/watch.log"
+                n=$((n + 1))
+                continue
+            fi
             CUDA_VISIBLE_DEVICES=$WATCH_GPU $P -W ignore "$T/quick_eval.py" "$C" "$W/epoch_$n.pth" 300 \
                 > "$W/watch_epoch_$n.log" 2>&1
             line=$(grep RESULT "$W/watch_epoch_$n.log")

@@ -181,4 +181,65 @@ def test_horizon_labels_and_formatting():
 def test_ap_helper_edge_cases():
     assert np.isnan(_ap_101(np.array([]), np.array([]), 0))
     assert _ap_101(np.array([]), np.array([]), 3) == 0.0
-    assert _ap_101(np.array([0.9, 0.8]), np.array([1, 1]), 2) == pytest.approx(1.0)
+    assert _ap_101(np.array([0.9, 0.8]), np.array([1, 1]), 2) == pytest.approx(1.0) 
+ 
+def test_occstq_is_one_against_itself():
+    gs, gi = scene()
+    r = run(copies(gs), copies(gi), gs, gi)
+    for m in [r] + list(r["per_horizon"].values()):
+        assert m["OccSTQ"] == m["OccAQ"] == m["OccSQ"] == pytest.approx(1.0)
+    assert "OccSTQ 100.0" in format_results(r)
+ 
+ 
+def test_occaq_credits_partial_overlap_that_vpq_does_not():
+    gs, gi = scene()
+    ps, pi = copies(gs), copies(gi)
+    for s, i in zip(ps, pi):
+        s[12:16, 12:16, 2], i[12:16, 12:16, 2] = FREE_CLASS, 0  # car 2 halved: IoU 0.5, not > 0.5
+    r = run(ps, pi, gs, gi)
+    assert r["VPQ_per_class"]["car"] == pytest.approx(0.5)
+    # Car 2: TPA * IoU / |g| = 48 * 0.5 / 96 = 0.25; car 1 and the pedestrian 1 each.
+    assert r["OccAQ"] == pytest.approx(2.25 / 3)
+    assert r["per_horizon"][0]["OccAQ"] == pytest.approx(2.25 / 3)
+ 
+ 
+def test_occaq_penalizes_an_id_switch_only_over_the_sequence():
+    gs, gi = scene()
+    pi = copies(gi)
+    a, b = pi[2] == 1, pi[2] == 2
+    pi[2][a], pi[2][b] = 2, 1
+    r = run(copies(gs), pi, gs, gi)
+    # Each car's track: 64 voxels with IoU 64 / 128 under its ID, 32 with IoU 32 / 160 under the other.
+    assert r["OccAQ"] == pytest.approx((2 * (64 * 0.5 + 32 * 0.2) / 96 + 1) / 3)
+    assert r["per_horizon"][2]["OccAQ"] == pytest.approx(1.0)
+ 
+ 
+def test_occaq_ignores_void_and_class_errors_occsq_does_not():
+    gs, gi = scene(T=1)
+    g_s, g_i = gs[0].copy(), gi[0].copy()
+    g_s[8:10, 18:20, 1:3] = CAR      # thing voxels without an ID: void
+    ps, pi = g_s.copy(), g_i.copy()
+    pi[8:10, 18:20, 1:3] = 9
+    ps[gi[0] == 1] = TRUCK
+    r = run([ps], [pi], [g_s], [g_i])
+    assert r["OccAQ"] == pytest.approx(1.0)
+    assert r["OccSQ"] < 1.0
+
+
+def test_occsq_is_the_mean_iou_of_the_classes_and_equals_panobenchs_miou():
+    """A hand-computed OccSQ: car 1 / 2, pedestrian 1 / 2, road 1 / 3, free left out. PanoBench's forecast mIoU
+    (eval_panobench.py) gives the same on these arrays; the two differ only for a class predicted but absent from the
+    ground truth, which OccSQ scores 0 and PanoBench leaves out."""
+    from eval_panobench import confusion, summarize
+    shape = (6, 1, 1)
+    gs = np.array([CAR, CAR, PED, ROAD, ROAD, FREE_CLASS]).reshape(shape)
+    gi = np.array([1, 1, 2, 0, 0, 0]).reshape(shape)
+    ps = np.array([CAR, PED, PED, ROAD, FREE_CLASS, ROAD]).reshape(shape)
+    pi = np.array([1, 2, 2, 0, 0, 0]).reshape(shape)
+    r = run([ps], [pi], [gs], [gi])
+    assert r["OccSQ"] == pytest.approx(4 / 9)
+    assert summarize(confusion(ps, gs, np.ones(shape, bool)))[2] == pytest.approx(4 / 9)
+    ps2 = ps.copy()
+    ps2[4, 0, 0] = TRUCK                                  # a class the ground truth does not hold
+    assert run([ps2], [pi], [gs], [gi])["OccSQ"] == pytest.approx((4 / 9 * 3 + 0) / 4)
+    assert summarize(confusion(ps2, gs, np.ones(shape, bool)))[2] == pytest.approx(4 / 9)

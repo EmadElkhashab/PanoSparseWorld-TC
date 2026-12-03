@@ -12,8 +12,18 @@ score needs neither val.py's stored predictions (killed for RAM beside trainings
 also writes the first setting's output, one <token>.npz per sample in val.py's --save-preds format, for the tools that
 read a --pred-dir (forecast_misses.py, baselines.py ub). --save-trunk (30 Oct) writes the trunk's own forecast instead
 (its decoding for the first setting: its voxels and classes, no IDs), as E0's val.py --save-preds, for a fine-tuned
-trunk's forecast-miss split. Run from the repo root:
-  python tools/panoptic/infer_sweep.py <config> <checkpoint> <N or all> [--breakdown] [--miou] [--save-dir DIR [--save-trunk]] '{}' '{"pts": {"padding": false}}' ...
+trunk's forecast-miss split. --save-all (7 Nov) also writes setting k >= 1 to DIR_s<k>. --full-horizons (7 Nov) scores
+only the samples with every forecast frame in their scene, PanoBench's sample set (eval_panoptic.py --full-horizons);
+the model still runs on, and --save-dir still writes, every sample. A range a:b in place of N (7 Nov) runs samples a to
+b - 1, to split val over GPUs (score the saved outputs with eval_panoptic.py). In online mode the loader skips a sample's
+earlier frames and the trunk reads them from its cache of image features, so a range first runs the earlier samples of
+a's scene, unscored and unsaved; its outputs then match a run from the start. --infos PKL (10 Nov) runs the samples of
+another infos file in place of the config's val set (whole scenes, e.g. data/panobench/splits/infos_val_dev.pkl, the
+scenes decode options are chosen on). --no-score (10 Nov) only saves: no metrics are accumulated (a third of a
+sample's time with several settings); score the saved outputs with eval_panoptic.py. --patch MODULE (12 Nov) calls
+MODULE.patch(model, cfg) on the built model, for offline checks that change what a setting decodes
+(tools.panoptic.analysis.motion_oracle). Run from the repo root:
+  python tools/panoptic/infer_sweep.py <config> <checkpoint> <N, a:b or all> [--breakdown] [--miou] [--full-horizons] [--infos PKL] [--no-score] [--patch MODULE] [--save-dir DIR [--save-trunk | --save-all]] '{}' '{"pts": {"padding": false}}' ...
 """
 import contextlib
 import copy
@@ -36,11 +46,12 @@ sys.path.insert(0, 'tools/panoptic')
 from mmdet3d.datasets import build_dataset  # noqa: E402
 from mmdet3d.models import build_model  # noqa: E402
 from error_breakdown import MISSES, frame_counts  # noqa: E402
-from eval_panoptic import KEYFRAME_DT, frame_targets, load_gt, pred_from_sparse  # noqa: E402
+from eval_panoptic import (KEYFRAME_DT, frame_targets, in_protocol, load_gt, pred_from_sparse,  # noqa: E402
+                           sample_range, scene_start)
 from panoptic_metrics import PanopticForecastEvaluator  # noqa: E402
 from loaders.old_metrics import Metric_mIoU  # noqa: E402
 
-GT_ROOT = 'data/nuscenes/occ3d_panoptic_tc'
+GT_ROOT = 'data/nuscenes/occ3d_panoptic_tc'  # a config's pb_root (PanoBench, 3 Nov) replaces it
 
 
 def save_sample(out_dir, token, results):
@@ -65,16 +76,35 @@ def main(argv):
         save_dir = argv[j + 1]
         argv = argv[:j] + argv[j + 2:]
         os.makedirs(save_dir, exist_ok=True)
+    infos_file = None
+    if '--infos' in argv:
+        j = argv.index('--infos')
+        infos_file = argv[j + 1]
+        argv = argv[:j] + argv[j + 2:]
+    patch = None
+    if '--patch' in argv:  # an analysis module's patch(model, cfg), applied to the built model (an oracle, ...)
+        j = argv.index('--patch')
+        patch = argv[j + 1]
+        argv = argv[:j] + argv[j + 2:]
+    no_score = '--no-score' in argv
+    assert not no_score or save_dir, '--no-score needs --save-dir'
     breakdown, with_miou, save_trunk = '--breakdown' in argv, '--miou' in argv, '--save-trunk' in argv
-    argv = [a for a in argv if a not in ('--breakdown', '--miou', '--save-trunk')]
+    full_horizons, save_all = '--full-horizons' in argv, '--save-all' in argv
+    assert not (save_all and (save_trunk or not save_dir)), '--save-all needs --save-dir and no --save-trunk'
+    argv = [a for a in argv if a not in ('--breakdown', '--miou', '--save-trunk', '--full-horizons', '--save-all',
+                                         '--no-score')]
     config, checkpoint, num = argv[:3]
     settings = [json.loads(s) for s in argv[3:]] or [{}]
     importlib.import_module('models')
     importlib.import_module('loaders')
     cfg = Config.fromfile(config)
+    if infos_file:
+        cfg.data.val.ann_file = infos_file
     model = build_model(cfg.model)
     load_checkpoint(model, checkpoint, map_location='cpu', strict=True)
     model.cuda().eval()
+    if patch:
+        importlib.import_module(patch).patch(model, cfg)
     head, trunk = model.instances(), model.pts_bbox_head
     predict, base = head.predict, dict(head.test_cfg)
     get_occ, trunk_base = trunk.get_occ, dict(trunk.test_cfg)
@@ -110,6 +140,8 @@ def main(argv):
             for r in occ:
                 r['sem_pred_trunk'] = r['sem_pred'].copy()
             if on_refined:
+                if getattr(model, 'canvas_stage', None) is not None:  # this setting's canvas_arm (design 6's test)
+                    outs['refined'] = model.refined_for(outs)
                 occ = refiner.refine_occupancy(occ, outs['refined'])
             res = predict(outs, occ, steps, **kw)
             if refiner is not None and not on_refined:
@@ -125,21 +157,40 @@ def main(argv):
     ds = build_dataset(cfg.data.val)
     infos = [dict(scene_name=i['scene_name'], token=i['token']) for i in ds.data_infos]
     steps = cfg.future_frames
-    n = len(ds) if num == 'all' else min(int(num), len(ds))
+    lo, n = sample_range(num, len(ds))
     evs = [PanopticForecastEvaluator() for _ in settings]
     mets = [[dict(sem=Metric_mIoU(use_image_mask=True), occ=Metric_mIoU(num_classes=2, use_image_mask=True),
                   trunk=Metric_mIoU(use_image_mask=True)) for _ in steps] for _ in settings]
     counts = [Counter() for _ in settings]
-    t0 = time.time()
-    for i in range(n):
+    if save_all:
+        for k in range(1, len(settings)):
+            os.makedirs(f'{save_dir}_s{k}', exist_ok=True)
+    first = scene_start(infos, lo)  # the trunk's cache needs the scene's earlier frames
+    if first < lo:
+        print(f'from sample {first}, the start of sample {lo}\'s scene (unscored)', flush=True)
+    t0, scored = time.time(), 0
+    for i in range(first, n):
+        if i > lo and i % 500 == 0:
+            print(f'{i}/{n} samples, {time.time() - t0:.0f}s', flush=True)
         data = scatter(collate([ds[i]], samples_per_gpu=1), [0])[0]
+        model.sample_token = infos[i]['token']  # for a --patch that looks the sample up (the metas hold no token)
         with torch.no_grad():
             model(return_loss=False, rescale=True, **data)
+        if i < lo:
+            continue  # filling the trunk's cache
         if save_dir:
             save_sample(save_dir, infos[i]['token'], [dict(occ_loc=r['occ_loc'], sem_pred=r['sem_pred'])
                                                       for r in occupied[0]] if save_trunk else captured[0])
+            if save_all:
+                for k in range(1, len(settings)):
+                    save_sample(f'{save_dir}_s{k}', infos[i]['token'], captured[k])
+        if no_score:
+            continue
         targets = frame_targets(infos, i, steps)
-        gts = [load_gt(GT_ROOT, infos[j]) for _, j in targets]
+        if full_horizons and not in_protocol(infos, i, steps):
+            continue   # not in PanoBench's sample set
+        scored += 1
+        gts = [load_gt(cfg.get('pb_root', GT_ROOT), infos[j]) for _, j in targets]
         if with_miou:
             lidar = [np.load(f'{GT_ROOT}/{infos[j]["scene_name"]}/{infos[j]["token"]}/labels.npz')['mask_lidar'].astype(bool)
                      for _, j in targets]
@@ -159,8 +210,10 @@ def main(argv):
             if breakdown and targets:
                 cnt.update(kind for (_, kind), m in frame_counts(preds[0][0], preds[0][1], *gts[0]).items()
                            for _ in range(m))
-        if (i + 1) % 500 == 0:
-            print(f'{i + 1}/{n} samples, {time.time() - t0:.0f}s', flush=True)
+    if no_score:
+        print(f'saved {n - lo} samples ({lo} to {n - 1}), {time.time() - t0:.0f}s', flush=True)
+        return
+    print(f'scored {scored} of {n - lo} samples ({lo} to {n - 1})' + (" (every forecast frame in the scene: PanoBench's set)" if full_horizons else ''))
     for s, ev, cnt, met in zip(settings, evs, counts, mets):
         r = ev.compute()
         h = r['per_horizon']
@@ -169,6 +222,8 @@ def main(argv):
                 + ' | AP ' + ' / '.join(f'{100 * h[k]["AP"]:.1f}' for k in h)
                 + f' | stuff PQ {100 * h[0.0]["PQ_st"]:.1f} | VPQ {100 * r["VPQ"]:.1f}'
                 + f' | ID switches {r["id_switches"]} ({100 * r["id_switch_rate"]:.1f}%)')
+        if 'OccSTQ' in r:   # 6 Nov: the gate's second metric
+            line += f' | OccSTQ {100 * r["OccSTQ"]:.1f} (AQ {100 * r["OccAQ"]:.1f}, SQ {100 * r["OccSQ"]:.1f})'
         if breakdown:
             total = sum(cnt[k] for k in ('forecast', 'found') + MISSES)
             line += ' | 0 s objects: ' + ', '.join(f'{k} {100 * cnt[k] / max(total, 1):.1f}%'

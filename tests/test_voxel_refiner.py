@@ -337,3 +337,217 @@ def test_depth_head_learns_the_rendered_depths():
     assert all(torch.isfinite(v) for v in losses.values()) and float(losses['loss_refine_depth']) < 0.2 * first
     depth = r._image_maps(outs['neck_feats'][0][0, :1], with_depth=True)[2].argmax(1)
     assert int(depth[0, 4, 1]) == 1 and int(depth[0, 4, 6]) == 3 and int(depth[0, 0, 1]) == 4   # rows 0-1: no surface
+
+
+def test_trunk_gradients_reach_only_what_trunk_grad_inputs_names():
+    p = np.full(17, 0.01)
+    p[CAR] = 0.9
+    sem = torch.full((1, *GRID), FREE, dtype=torch.long)
+    sem[0, 2, 3, 0] = CAR
+    for names in ((), ('feat',), ('feat', 'sem')):
+        r = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, trunk_grad_inputs=names)
+        outs = toy_outs([[2, 3, 0]], [p])
+        outs['query_feat'].requires_grad_(True)
+        outs['all_cls_scores'][-1].requires_grad_(True)
+        sum(r.loss(outs, sem).values()).backward()
+        assert (outs['query_feat'].grad is not None) == ('feat' in names)
+        assert (outs['all_cls_scores'][-1].grad is not None) == ('sem' in names)
+
+
+def test_one_pass_gives_the_same_losses_and_a_refined_dict_that_trains_the_refiner():
+    torch.manual_seed(0)
+    r = small_refiner()
+    p = np.full(17, 0.01)
+    p[CAR] = 0.9
+    outs = toy_outs([[2, 3, 0], [5, 5, 1]], [p, p])
+    sem = torch.full((1, *GRID), FREE, dtype=torch.long)
+    sem[0, 2, 3, 0] = CAR
+    bev, occ, cls = r.features(outs)
+    a, b = r.loss(outs, sem), r.loss(outs, sem, logits=(occ, cls))
+    assert all(torch.allclose(a[k], b[k]) for k in a)
+    ref = r.as_refined(bev, occ, cls)
+    assert not ref['occupied'].requires_grad
+    ref['bev'].sum().backward()
+    assert r.stem[0].weight.grad is not None
+
+
+def test_as_refined_scales_or_cuts_the_heads_gradient_into_the_refiner():
+    torch.manual_seed(0)
+    r = small_refiner()
+    p = np.full(17, 0.01)
+    p[CAR] = 0.9
+    feats = r.features(toy_outs([[2, 3, 0], [5, 5, 1]], [p, p]))
+
+    def stem_grad(grad):
+        r.zero_grad()
+        ref = r.as_refined(*feats, grad=grad)
+        (ref['bev'].sum() + ref['occ'].sum()).backward(retain_graph=True)
+        return r.stem[0].weight.grad.clone()
+
+    full, half = stem_grad(1.0), stem_grad(0.5)
+    assert full.abs().sum() > 0 and torch.allclose(half, 0.5 * full)
+    cut = r.as_refined(*feats, grad=0.0)
+    assert not any(cut[k].requires_grad for k in ('bev', 'occ', 'cls'))
+    assert torch.equal(cut['occ'], r.as_refined(*feats)['occ'])           # the same values either way
+
+
+# ------------------------------------------------------------------ design 9r: the refiner inside the trunk's loop (18 Nov)
+def layered_outs(layers_vox, probs):
+    """Trunk outputs of len(layers_vox) decoder layers, one anchor per point, layer l's points at the voxels
+    layers_vox[l], with its own anchor features (all_query_feats) and class scores."""
+    outs = dict(all_refine_pts=[], all_cls_scores=[], all_query_feats=[])
+    for l, vox in enumerate(layers_vox):
+        o = toy_outs(vox, [probs] * len(vox))
+        outs['all_refine_pts'].append(o['all_refine_pts'][0])
+        outs['all_cls_scores'].append(o['all_cls_scores'][0])
+        outs['all_query_feats'].append(torch.full((1, len(vox), 16), float(l + 1)))
+    outs['query_feat'] = outs['all_query_feats'][-1]
+    return outs
+
+
+def car_probs():
+    p = np.full(17, 0.01)
+    p[CAR] = 0.9
+    return p
+
+
+def test_loop_losses_with_a_constant_head_are_log_2_and_log_17_scaled_by_the_loop_weight_per_layer():
+    """With the head's weights and biases at zero every occupancy logit and class logit is 0: the BCE is ln 2 on every
+    camera-visible voxel and the cross-entropy ln 17 on every occupied one (class weights 1). loop_layers (0, 2) with
+    loop_weight 0.5: four losses, 0.5 ln 2 and 0.5 ln 17 under 'loop0.' and 'loop2.'."""
+    r = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, loop_layers=(0, 2), loop_weight=0.5)
+    torch.nn.init.zeros_(r.head.weight)
+    torch.nn.init.zeros_(r.head.bias)
+    sem = torch.full((1, *GRID), FREE, dtype=torch.long)
+    sem[0, 2, 3, 0] = CAR
+    outs = layered_outs([[[1, 1, 0]], [[2, 3, 0]], [[5, 5, 1]]], car_probs())
+    got = {k: float(v) for k, v in r.loop_loss(outs, sem).items()}
+    want = {f'loop{l}.loss_refine_{n}': 0.5 * v for l in (0, 2) for n, v in (('occ', np.log(2)), ('cls', np.log(17)))}
+    assert got.keys() == want.keys() and all(abs(got[k] - want[k]) < 1e-5 for k in want)
+
+
+def test_each_loop_layer_reads_its_own_points_scores_and_features():
+    """Three layers whose points sit in different voxels and whose anchor features differ: the loop loss of layer l
+    equals the refiner's loss on outs that hold layer l's points, scores and features as their last (an independent
+    construction), and the three layers' losses differ; the last layer's own losses are not among them."""
+    torch.manual_seed(0)
+    r = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, loop_layers=(0, 1))
+    sem = torch.full((1, *GRID), FREE, dtype=torch.long)
+    sem[0, 2, 3, 0] = CAR
+    layers = [[[1, 1, 0]], [[2, 3, 0], [2, 4, 0]], [[6, 6, 1]]]
+    outs = layered_outs(layers, car_probs())
+    got = r.loop_loss(outs, sem)
+    for l in (0, 1):
+        alone = dict(all_refine_pts=[outs['all_refine_pts'][l]], all_cls_scores=[outs['all_cls_scores'][l]],
+                     query_feat=outs['all_query_feats'][l])
+        want = r.loss(alone, sem)
+        assert all(torch.allclose(got[f'loop{l}.{k}'], v) for k, v in want.items())
+    assert not torch.allclose(got['loop0.loss_refine_occ'], got['loop1.loss_refine_occ'])
+    assert not any(k.startswith('loop2') for k in got) and 'loss_refine_occ' not in got
+
+
+def test_loop_gradients_reach_the_earlier_layers_anchor_features_only_as_trunk_grad_inputs_allow():
+    """loop_layers (0, 1): with trunk_grad_inputs ('feat',) the loop losses send gradient to layers 0 and 1's anchor
+    features and not to the last layer's (its loss is the refiner's own) nor to any points; without, to none."""
+    sem = torch.full((1, *GRID), FREE, dtype=torch.long)
+    sem[0, 2, 3, 0] = CAR
+    for names in (('feat',), ()):
+        r = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, trunk_grad_inputs=names, loop_layers=(0, 1))
+        outs = layered_outs([[[1, 1, 0]], [[2, 3, 0]], [[5, 5, 1]]], car_probs())
+        for f in outs['all_query_feats'] + outs['all_refine_pts']:
+            f.requires_grad_(True)
+        sum(r.loop_loss(outs, sem).values()).backward()
+        feats = [f.grad is not None and bool(f.grad.abs().sum() > 0) for f in outs['all_query_feats']]
+        assert feats == ([True, True, False] if names else [False, False, False])
+        assert all(p.grad is None for p in outs['all_refine_pts'])
+
+
+def test_inference_reads_the_last_layer_only_whatever_the_earlier_layers_hold():
+    """features() with loop_layers set gives the same output as a refiner without them (same weights), and changing
+    the earlier layers' points and features changes nothing."""
+    torch.manual_seed(1)
+    a = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, loop_layers=(0, 1)).eval()
+    b = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID).eval()
+    b.load_state_dict(a.state_dict())
+    outs = layered_outs([[[1, 1, 0]], [[2, 3, 0]], [[5, 5, 1]]], car_probs())
+    other = layered_outs([[[7, 7, 1]], [[0, 0, 0]], [[5, 5, 1]]], car_probs())
+    other['all_refine_pts'][-1], other['all_cls_scores'][-1] = outs['all_refine_pts'][-1], outs['all_cls_scores'][-1]
+    other['query_feat'] = outs['query_feat']
+    with torch.no_grad():
+        fa, fb, fo = a.features(outs), b.features(outs), a.features(other)
+    assert all(torch.equal(x, y) for x, y in zip(fa, fb)) and all(torch.equal(x, y) for x, y in zip(fa, fo))
+
+
+def test_detector_adds_the_loop_losses_after_the_refiners_own():
+    """SparseWorldPanoptic.forward_train with recorders: a refiner with loop_layers gets loop_loss once, after its own
+    loss and on the same outs; its losses join under their own names and the others keep theirs. Without
+    loop_layers it is not called."""
+    from models.sparse_world_panoptic import SparseWorldPanoptic
+    log = []
+
+    class Trunk(torch.nn.Module):
+        def forward(self, feats, metas, fut2cur, fut_list):
+            return dict(trunk='outs')
+
+        def loss(self, sem, mask, outs):
+            return dict(loss_trunk=torch.tensor(1.0))
+
+    class Refiner:
+        def __init__(self, loop_layers):
+            self.loop_layers = loop_layers
+
+        def loss(self, outs, sem, mask, seg, depth, logits=None):
+            log.append(('refiner loss', outs.get('trunk')))
+            return dict(loss_refine_occ=torch.tensor(2.0))
+
+        def loop_loss(self, outs, sem, mask):
+            log.append(('loop loss', outs.get('trunk'), tuple(sem.shape)))
+            return {'loop3.loss_refine_occ': torch.tensor(5.0)}
+
+    class Head:
+        needs_refined = False
+
+        def loss(self, outs, sem, inst, steps):
+            log.append('head loss')
+            return dict(loss_obj=torch.tensor(3.0))
+
+    det = object.__new__(SparseWorldPanoptic)
+    torch.nn.Module.__init__(det)
+    det.freeze_trunk, det.freeze_refiner, det.freeze_instance_head, det.canvas_alone = False, False, False, False
+    det.extract_feat = lambda img, metas: ['feat']
+    det.pts_bbox_head, det.instance_head, det.canvas_stage = Trunk(), Head(), None
+    frames = [torch.zeros(1, 2, 2, 1, dtype=torch.long) for _ in range(4)]
+    args = dict(img_metas=[{}], img=None, voxel_semantics=frames, voxel_instances=frames,
+                mask_camera=[f.bool() for f in frames], fut2cur=[torch.eye(4)[None]] * 4, fut_list=[0, 2, 4, 6])
+    det.voxel_refiner = Refiner((3,))
+    losses = det.forward_train(**args)
+    assert log == [('refiner loss', 'outs'), ('loop loss', 'outs', (4, 2, 2, 1)), 'head loss']
+    assert {k: float(v) for k, v in losses.items()} == {'loss_trunk': 1.0, 'loss_refine_occ': 2.0,
+                                                        'loop3.loss_refine_occ': 5.0, 'loss_obj': 3.0}
+    del log[:]
+    det.voxel_refiner = Refiner(())
+    det.forward_train(**args)
+    assert log == [('refiner loss', 'outs'), 'head loss']
+
+
+def test_loop_checkpointing_gives_the_same_losses_and_gradients_as_keeping_the_activations():
+    """loop_checkpoint only changes what is kept for the backward pass: the same loop losses, and the same gradients
+    in the refiner's weights and in the earlier layers' anchor features, as without it."""
+    sem = torch.full((1, *GRID), FREE, dtype=torch.long)
+    sem[0, 2, 3, 0] = CAR
+    runs = []
+    for ckpt in (True, False):
+        torch.manual_seed(2)
+        r = VoxelRefiner(embed_dims=16, feat_dims=4, hidden=16, grid=GRID, trunk_grad_inputs=('feat',),
+                         loop_layers=(0, 1), loop_checkpoint=ckpt)
+        outs = layered_outs([[[1, 1, 0]], [[2, 3, 0], [3, 3, 0]], [[5, 5, 1]]], car_probs())
+        for f in outs['all_query_feats']:
+            f.requires_grad_(True)
+        losses = r.loop_loss(outs, sem)
+        sum(losses.values()).backward()
+        runs.append((losses, [p.grad.clone() for p in r.parameters() if p.grad is not None],
+                     [f.grad.clone() for f in outs['all_query_feats'][:2]]))
+    (la, ga, fa), (lb, gb, fb) = runs
+    assert la.keys() == lb.keys() and all(torch.allclose(la[k], lb[k]) for k in la)
+    assert len(ga) == len(gb) > 0 and all(torch.allclose(x, y, atol=1e-6) for x, y in zip(ga, gb))
+    assert all(torch.allclose(x, y, atol=1e-6) for x, y in zip(fa, fb))

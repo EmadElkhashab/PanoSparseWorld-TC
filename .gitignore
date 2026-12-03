@@ -55,3 +55,6 @@ visualizations
 *.pth
 facebook__dinov3-convnext-base-pretrain-lvd1689m
 facebook__dinov3-vitb16-pretrain-lvd1689m
+# Local runs, predictions, logs and uploads not meant for the repo
+work_dirs/
+motion_eval/
